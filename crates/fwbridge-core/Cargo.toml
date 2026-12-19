@@ -1,0 +1,35 @@
+[package]
+name = "fwbridge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust library to unpack OEM Windows BIOS/UEFI installers, verify host ESRT compatibility, and package fwupd .cab updates"
+
+[lints]
+workspace = true
+
+[features]
+default = ["inno", "nsis"]
+inno = ["dep:innospect"]
+nsis = ["dep:nsis"]
+
+[dependencies]
+cab.workspace = true
+flate2.workspace = true
+goblin.workspace = true
+innospect = { workspace = true, optional = true }
+nsis = { workspace = true, optional = true }
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sevenz-rust2.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
