@@ -20,5 +20,6 @@
 
 pub mod error;
 pub mod model;
+pub mod unpack;
 
 pub use error::{FwBridgeError, Result};
