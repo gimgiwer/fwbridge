@@ -488,7 +488,7 @@ fn parses_fmp_v1_v2_v3_and_ami_fid_specs() {
     let truncated_parsed = parse_capsule(&truncated_cap);
     assert!(truncated_parsed.is_some());
     if let Some(p) = truncated_parsed {
-        assert!(p.fmp_images.is_empty());
+        assert_eq!(p.fmp_images.len(), 0);
     }
 
     // AMI Aptio V $FID block with exact spec offsets (+0x07 tag, +0x26 maj, +0x29 min, +0x2c date).

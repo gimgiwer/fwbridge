@@ -505,7 +505,7 @@ fn create_staging_dir(parent: &Path) -> miette::Result<PathBuf> {
             Err(err) => return Err(miette::miette!("{err}")),
         }
     }
-    bail!("could not create a unique extraction staging directory")
+    bail!("could not create a unique extraction staging directory");
 }
 
 fn ensure_no_symlink_escape(canon_root: &Path, safe_rel: &str) -> miette::Result<PathBuf> {
