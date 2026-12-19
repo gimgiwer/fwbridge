@@ -20,7 +20,10 @@
 
 pub mod error;
 pub mod firmware;
+pub mod host;
 pub mod model;
+pub mod package;
 pub mod unpack;
+pub mod verify;
 
 pub use error::{FwBridgeError, Result};
