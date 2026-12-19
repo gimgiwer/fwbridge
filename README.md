@@ -24,6 +24,7 @@ OEM Windows BIOS/UEFI update executable (`.exe`) to `fwupd` `.cab` and UEFI Caps
 - [How it works](#how-it-works)
 - [Supported formats](#supported-formats)
 - [Commands and options](#commands-and-options)
+- [Arch Linux packages](#arch-linux-packages)
 - [Quick start](#quick-start)
 - [Safety model and caveats](#safety-model-and-caveats)
 - [Building from source](#building-from-source)
@@ -56,6 +57,16 @@ Many laptop vendors (Lenovo Legion/IdeaPad, Asus, Acer, MSI, HP, Dell) publish c
 | `fwbridge inspect <input>` | Unpack and inspect an `.exe`, `.fd`, or `.cap` package (read-only). | `--json`, `--no-host` |
 | `fwbridge convert <input> -o <output>` | Verify and package a payload into a `fwupd` `.cab` archive (and optional `.cap`). | `--candidate`, `--guid`, `--fw-version`, `--version-format`, `--vendor`, `--capsule-header none\|bytes28\|bytes4096`, `--capsule-flags`, `--compress none\|mszip`, `--emit-capsule`, `--no-host`, `--force` |
 | `fwbridge extract <input> -o <dir>` | Write unpacked payloads, `platform.ini`, `.inf`, and `.efi` tools to a directory. | `-o, --output` |
+
+### Arch Linux packages
+
+Choose one package variant. They all install the `fwbridge` command and conflict with the other variants.
+
+| Package | Source | Install |
+| :--- | :--- | :--- |
+| [`fwbridge`](https://aur.archlinux.org/packages/fwbridge) | Builds the tagged release from source. | `paru -S fwbridge` |
+| [`fwbridge-bin`](https://aur.archlinux.org/packages/fwbridge-bin) | Installs the prebuilt x86_64 GNU release binary. | `paru -S fwbridge-bin` |
+| [`fwbridge-git`](https://aur.archlinux.org/packages/fwbridge-git) | Builds the current `main` branch from Git. | `paru -S fwbridge-git` |
 
 ### Quick start
 
@@ -158,6 +169,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution licensing terms before o
 - [Как это работает](#как-это-работает)
 - [Поддерживаемые форматы](#поддерживаемые-форматы)
 - [Команды и флаги](#команды-и-флаги)
+- [Пакеты Arch Linux](#пакеты-arch-linux)
 - [Быстрый старт](#быстрый-старт)
 - [Модель безопасности и ограничения](#модель-безопасности-и-ограничения)
 - [Сборка из исходников](#сборка-из-исходников)
@@ -190,6 +202,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution licensing terms before o
 | `fwbridge inspect <input>` | Распаковка и анализ `.exe`, `.fd` или `.cap` в режиме только для чтения. | `--json`, `--no-host` |
 | `fwbridge convert <input> -o <output>` | Проверка и упаковка образа в архив `fwupd` `.cab` (и при необходимости `.cap`). | `--candidate`, `--guid`, `--fw-version`, `--version-format`, `--vendor`, `--capsule-header none\|bytes28\|bytes4096`, `--capsule-flags`, `--compress none\|mszip`, `--emit-capsule`, `--no-host`, `--force` |
 | `fwbridge extract <input> -o <dir>` | Извлечение распакованных образов, `platform.ini`, `.inf` и `.efi`-утилит в каталог. | `-o, --output` |
+
+### Пакеты Arch Linux
+
+Выберите один вариант пакета. Все варианты устанавливают команду `fwbridge` и конфликтуют друг с другом.
+
+| Пакет | Источник | Установка |
+| :--- | :--- | :--- |
+| [`fwbridge`](https://aur.archlinux.org/packages/fwbridge) | Собирает помеченный релиз из исходников. | `paru -S fwbridge` |
+| [`fwbridge-bin`](https://aur.archlinux.org/packages/fwbridge-bin) | Устанавливает готовый бинарник релиза для x86_64 GNU/Linux. | `paru -S fwbridge-bin` |
+| [`fwbridge-git`](https://aur.archlinux.org/packages/fwbridge-git) | Собирает текущую ветку `main` из Git. | `paru -S fwbridge-git` |
 
 ### Быстрый старт
 
