@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::io::{Cursor, Read, Write};
 
 use cab::{Cabinet, CabinetBuilder, CompressionType};
@@ -18,7 +19,7 @@ use fwbridge_core::model::{
 };
 use fwbridge_core::package::{
     CapsuleHeaderMode, PackageOptions, build_metainfo_xml, format_esrt_version,
-    prepare_firmware_bin, write_fwupd_cab,
+    prepare_firmware_bin, write_bytes_atomic, write_fwupd_cab,
 };
 use fwbridge_core::unpack::{sanitize_entry_path, unpack_recursive};
 use fwbridge_core::verify::evaluate_compatibility;
@@ -277,6 +278,31 @@ fn builds_valid_metainfo_xml_with_sha256_and_cab_options() {
 }
 
 #[test]
+fn writes_bytes_atomically_and_replaces_complete_output() {
+    let dir = std::env::temp_dir().join(format!("fwbridge_atomic_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    assert!(fs::create_dir_all(&dir).is_ok());
+    let path = dir.join("payload.bin");
+
+    assert!(write_bytes_atomic(&path, b"first payload").is_ok());
+    assert_eq!(fs::read(&path).ok().as_deref(), Some(&b"first payload"[..]));
+    assert!(write_bytes_atomic(&path, b"second payload").is_ok());
+    assert_eq!(
+        fs::read(&path).ok().as_deref(),
+        Some(&b"second payload"[..])
+    );
+    let leftovers = fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".fwbridge-"))
+        .count();
+    assert_eq!(leftovers, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn compatibility_covers_all_verdicts_and_risk_warnings() {
     let guid = sample_guid();
     let other_guid =
@@ -307,6 +333,7 @@ fn compatibility_covers_all_verdicts_and_risk_warnings() {
     let below = evaluate_compatibility(&report, &old_art, &host);
     assert_eq!(below.version_relation, VersionRelation::BelowMinimum);
     assert_ne!(below.blocking_errors.len(), 0);
+    assert!(!below.force_override_allowed());
 
     // SameVersion and Downgrade emit caution warnings.
     let same_art = sample_artifact(Some(guid), Some(1_931_694_134));
@@ -322,6 +349,7 @@ fn compatibility_covers_all_verdicts_and_risk_warnings() {
     // GUID mismatch and missing GUID block conversion.
     let mismatch = evaluate_compatibility(&report, &sample_artifact(Some(other_guid), None), &host);
     assert_ne!(mismatch.blocking_errors.len(), 0);
+    assert!(mismatch.force_override_allowed());
     let missing = evaluate_compatibility(&report, &sample_artifact(None, None), &host);
     assert_ne!(missing.blocking_errors.len(), 0);
 
@@ -442,6 +470,27 @@ fn parses_fmp_v1_v2_v3_and_ami_fid_specs() {
         assert_eq!(p.fmp_images.len(), 0);
     }
 
+    // A declared image span that extends beyond the capsule body is malformed.
+    let mut truncated = Vec::new();
+    truncated.extend_from_slice(&1u32.to_le_bytes());
+    truncated.extend_from_slice(&0u16.to_le_bytes());
+    truncated.extend_from_slice(&1u16.to_le_bytes());
+    truncated.extend_from_slice(&16u64.to_le_bytes());
+    let mut truncated_header = vec![0u8; 32];
+    truncated_header[0..4].copy_from_slice(&1u32.to_le_bytes());
+    truncated_header[4..20].copy_from_slice(&img_guid.to_bytes_le());
+    truncated_header[24..28].copy_from_slice(&0x100u32.to_le_bytes());
+    truncated.extend_from_slice(&truncated_header);
+    truncated.extend_from_slice(&[0u8; 16]);
+    let truncated_cap =
+        wrap_capsule_header(&truncated, FMP_CAPSULE_GUID, 0, CapsuleHeaderSize::Header28)
+            .unwrap_or_default();
+    let truncated_parsed = parse_capsule(&truncated_cap);
+    assert!(truncated_parsed.is_some());
+    if let Some(p) = truncated_parsed {
+        assert!(p.fmp_images.is_empty());
+    }
+
     // AMI Aptio V $FID block with exact spec offsets (+0x07 tag, +0x26 maj, +0x29 min, +0x2c date).
     let mut fid = vec![0u8; 0x40];
     fid[0..4].copy_from_slice(b"$FID");
@@ -458,6 +507,34 @@ fn parses_fmp_v1_v2_v3_and_ami_fid_specs() {
         assert_eq!(f.project_tag.as_deref(), Some("ROGSTRIX9"));
         assert_eq!(f.bios_version.as_deref(), Some("123.45"));
         assert_eq!(f.build_date.as_deref(), Some("2026-09-17"));
+    }
+}
+
+#[test]
+fn accepts_exact_minimum_fmp_payload_header() {
+    let img_guid =
+        Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap_or_else(|_| Uuid::nil());
+    let mut exact = Vec::new();
+    exact.extend_from_slice(&1u32.to_le_bytes());
+    exact.extend_from_slice(&0u16.to_le_bytes());
+    exact.extend_from_slice(&1u16.to_le_bytes());
+    exact.extend_from_slice(&16u64.to_le_bytes());
+    let mut exact_header = vec![0u8; 32];
+    exact_header[0..4].copy_from_slice(&1u32.to_le_bytes());
+    exact_header[4..20].copy_from_slice(&img_guid.to_bytes_le());
+    exact_header[24..28].copy_from_slice(&16u32.to_le_bytes());
+    exact.extend_from_slice(&exact_header);
+    exact.extend_from_slice(b"MSS1");
+    exact.extend_from_slice(&16u32.to_le_bytes());
+    exact.extend_from_slice(&0x0102_0304u32.to_le_bytes());
+    exact.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    let exact_cap = wrap_capsule_header(&exact, FMP_CAPSULE_GUID, 0, CapsuleHeaderSize::Header28)
+        .unwrap_or_default();
+    let exact_parsed = parse_capsule(&exact_cap);
+    assert!(exact_parsed.is_some());
+    if let Some(p) = exact_parsed {
+        assert_eq!(p.fmp_images.len(), 1);
+        assert_eq!(p.fmp_images[0].fw_version, Some(0x0102_0304));
     }
 }
 

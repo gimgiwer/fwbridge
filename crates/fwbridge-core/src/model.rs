@@ -226,3 +226,14 @@ pub struct CompatibilityReport {
     pub blocking_errors: Vec<String>,
     pub warnings: Vec<RiskWarning>,
 }
+
+impl CompatibilityReport {
+    /// Returns whether `--force` may override the report's blocking errors.
+    ///
+    /// Anti-rollback protection is always enforced because installing a
+    /// firmware image below the platform minimum can permanently brick a host.
+    #[must_use]
+    pub const fn force_override_allowed(&self) -> bool {
+        !matches!(self.version_relation, VersionRelation::BelowMinimum)
+    }
+}

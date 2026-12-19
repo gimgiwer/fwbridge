@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cab::{CabinetBuilder, CompressionType};
 use quick_xml::Writer;
@@ -369,28 +369,88 @@ pub fn write_fwupd_cab(output_path: &Path, payload: &[u8], opts: &PackageOptions
     folder.add_file("firmware.metainfo.xml");
     folder.add_file("firmware.bin");
 
-    let file = std::fs::File::create(output_path)?;
-    let mut writer = builder
-        .build(file)
-        .map_err(|e| FwBridgeError::Package(format!("failed to create cab writer: {e}")))?;
+    let (temp_path, file) = create_atomic_temp(output_path)?;
+    let write_result = (|| -> Result<()> {
+        let mut writer = builder
+            .build(file)
+            .map_err(|e| FwBridgeError::Package(format!("failed to create cab writer: {e}")))?;
 
-    while let Some(mut entry) = writer
-        .next_file()
-        .map_err(|e| FwBridgeError::Package(format!("cab next_file error: {e}")))?
-    {
-        match entry.file_name() {
-            "firmware.metainfo.xml" => entry.write_all(xml.as_bytes())?,
-            "firmware.bin" => entry.write_all(&firmware_bin)?,
-            other => {
-                return Err(FwBridgeError::Package(format!(
-                    "unexpected cab entry {other}"
-                )));
+        while let Some(mut entry) = writer
+            .next_file()
+            .map_err(|e| FwBridgeError::Package(format!("cab next_file error: {e}")))?
+        {
+            match entry.file_name() {
+                "firmware.metainfo.xml" => entry.write_all(xml.as_bytes())?,
+                "firmware.bin" => entry.write_all(&firmware_bin)?,
+                other => {
+                    return Err(FwBridgeError::Package(format!(
+                        "unexpected cab entry {other}"
+                    )));
+                }
             }
         }
-    }
 
-    writer
-        .finish()
-        .map_err(|e| FwBridgeError::Package(format!("failed to finalize cab: {e}")))?;
+        writer
+            .finish()
+            .map_err(|e| FwBridgeError::Package(format!("failed to finalize cab: {e}")))?;
+        std::fs::File::open(&temp_path)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    std::fs::rename(&temp_path, output_path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp_path);
+        FwBridgeError::Io(err)
+    })?;
     Ok(())
+}
+
+fn create_atomic_temp(output_path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    let parent = output_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = output_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| FwBridgeError::Package("output path has no valid file name".to_owned()))?;
+    let pid = std::process::id();
+    for attempt in 0..100u32 {
+        let temp_path = parent.join(format!(".{name}.fwbridge-{pid}-{attempt}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(FwBridgeError::Io(err)),
+        }
+    }
+    Err(FwBridgeError::Package(
+        "could not create a unique temporary output file".to_owned(),
+    ))
+}
+
+/// Writes a file through a same-directory temporary file and atomic rename.
+///
+/// # Errors
+/// Returns an error if the temporary file cannot be created, written, synced, or renamed.
+pub fn write_bytes_atomic(output_path: &Path, bytes: &[u8]) -> Result<()> {
+    let (temp_path, mut file) = create_atomic_temp(output_path)?;
+    let write_result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    std::fs::rename(&temp_path, output_path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp_path);
+        FwBridgeError::Io(err)
+    })
 }

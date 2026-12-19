@@ -124,12 +124,12 @@ sudo fwupdmgr modify-config OnlyTrusted true
 ### Safety model and caveats
 
 - `fwbridge` never modifies `/boot`, `/sys/firmware/efi/efivars`, or `/etc/fwupd` and never flashes firmware itself.
-- Refuses to build a `.cab` on ESRT GUID mismatch or below-minimum (`anti-rollback`) version unless `--force` is passed. `--guid` is applied before `evaluate_compatibility`, so it does not bypass `BelowMinimum`.
+- Refuses to build a `.cab` on ESRT GUID mismatch or below-minimum (`anti-rollback`) version. `--force` can override a GUID mismatch, but never bypasses `BelowMinimum`. `--guid` is applied before `evaluate_compatibility`.
 - Flags `ForceFlash ALL=1` and `UpdateFactoryCopy=1` (verified against Insyde `IhisiServicesSmm` `PreservedTable2` on Lenovo `83M0`): flashing can wipe custom Secure Boot keys (`sbctl`) and EFI `BootOrder` entries while `KeepSecureBootMode` leaves Secure Boot enabled. Disable Secure Boot or prepare a `/EFI/BOOT/BOOTX64.EFI` fallback before rebooting into the flash.
 - Checks AC power and battery level even when `platform.ini` is absent. On Lenovo `83M0`, battery should be at least 30% and AC power connected; without AC, EC check `0xa3 & 0x80` silently skips `SetImage`.
 - Reminds about TPM2 PCR 0/7 changes affecting LUKS or BitLocker unsealing.
 - Certificates printed by `inspect` are extracted for display only and are not cryptographically verified against any trust store or Authenticode digest.
-- Extraction enforces bounded byte/file/entry/depth limits against zip-bombs, rejects symlink traversal, and opens output files with `create_new(true)` to prevent silent overwrites.
+- Extraction enforces bounded byte/file/entry/depth limits against zip-bombs, rejects symlink traversal, writes into a private staging directory, and atomically publishes a new output directory. Existing output directories are rejected.
 
 ### Building from source
 
@@ -258,7 +258,7 @@ sudo fwupdmgr modify-config OnlyTrusted true
 ### Модель безопасности и ограничения
 
 - `fwbridge` никогда не меняет `/boot`, `/sys/firmware/efi/efivars` и `/etc/fwupd` и не прошивает устройство напрямую.
-- Отказывается собирать `.cab` при несовпадении ESRT GUID или версии ниже минимальной (`anti-rollback`), если не передан `--force`. Флаг `--guid` применяется до `evaluate_compatibility`, поэтому не позволяет обойти проверку `BelowMinimum`.
+- Отказывается собирать `.cab` при несовпадении ESRT GUID или версии ниже минимальной (`anti-rollback`). Флаг `--force` может обойти несовпадение GUID, но никогда не отключает проверку `BelowMinimum`. Флаг `--guid` применяется до `evaluate_compatibility`.
 - Отмечает `ForceFlash ALL=1` и `UpdateFactoryCopy=1` (подтверждено разбором `IhisiServicesSmm` / `PreservedTable2` на Lenovo `83M0`): прошивка способна стереть пользовательские ключи Secure Boot (`sbctl`) и записи EFI `BootOrder`, при этом `KeepSecureBootMode` оставит Secure Boot включённым. Перед перезагрузкой нужно отключить Secure Boot либо подготовить fallback `/EFI/BOOT/BOOTX64.EFI`.
 - Проверяет питание от сети и уровень заряда батареи даже при отсутствии `platform.ini`. На Lenovo `83M0` заряд должен быть не ниже 30% с подключённым блоком питания; без AC проверка EC `0xa3 & 0x80` молча пропустит `SetImage`.
 - Напоминает об изменении TPM2 PCR 0/7, влияющем на автоматическую расшифровку LUKS и BitLocker.

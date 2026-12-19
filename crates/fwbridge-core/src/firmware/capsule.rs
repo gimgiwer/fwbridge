@@ -116,6 +116,12 @@ fn parse_fmp_header(body: &[u8]) -> Option<Vec<FmpImageInfo>> {
         let update_image_type_id = Uuid::from_bytes_le(guid_bytes);
         let update_image_index = img[20];
         let update_image_size = u32::from_le_bytes([img[24], img[25], img[26], img[27]]);
+        let image_end = item_off
+            .checked_add(hdr_len)
+            .and_then(|start| start.checked_add(update_image_size as usize));
+        if image_end.is_none_or(|end| end > body.len()) {
+            return None;
+        }
         let hardware_instance = if img_ver >= 2 {
             u64::from_le_bytes([
                 img[32], img[33], img[34], img[35], img[36], img[37], img[38], img[39],
@@ -163,6 +169,9 @@ fn parse_fmp_payload_header(
         img_slice[off + 7],
     ]);
     if header_size < 16 {
+        return (None, None);
+    }
+    if header_size as usize > end.saturating_sub(start) {
         return (None, None);
     }
     let fw_version = u32::from_le_bytes([

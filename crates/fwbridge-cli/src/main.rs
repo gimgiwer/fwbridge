@@ -11,7 +11,7 @@ use fwbridge_core::model::{
     CompatibilityReport, FirmwareArtifact, HostProbe, PackageReport, WarningSeverity,
 };
 use fwbridge_core::package::{
-    CapsuleHeaderMode, PackageOptions, prepare_firmware_bin, write_fwupd_cab,
+    CapsuleHeaderMode, PackageOptions, prepare_firmware_bin, write_bytes_atomic, write_fwupd_cab,
 };
 use fwbridge_core::unpack::{MAX_TOTAL_BYTES, sanitize_entry_path};
 use fwbridge_core::verify::evaluate_compatibility;
@@ -278,13 +278,15 @@ fn cmd_convert(args: &ConvertArgs) -> miette::Result<()> {
         .map(|h| evaluate_compatibility(&report, &effective_artifact, h));
 
     if let Some(c) = &compat
-        && !c.blocking_errors.is_empty()
-        && !args.force
+        && conversion_is_blocked(c, args.force)
     {
         for err in &c.blocking_errors {
             eprintln!("error: {err}");
         }
-        bail!("compatibility check failed (pass --force to override)");
+        if c.force_override_allowed() {
+            bail!("compatibility check failed (pass --force to override)");
+        }
+        bail!("compatibility check failed; anti-rollback errors cannot be overridden");
     }
 
     let esrt_guid = effective_artifact
@@ -321,6 +323,10 @@ fn cmd_convert(args: &ConvertArgs) -> miette::Result<()> {
         cap_emitted,
     );
     Ok(())
+}
+
+fn conversion_is_blocked(compat: &CompatibilityReport, force: bool) -> bool {
+    !compat.blocking_errors.is_empty() && (!force || !compat.force_override_allowed())
 }
 
 fn build_convert_options(
@@ -384,7 +390,7 @@ fn emit_standalone_capsule(
     {
         fs::create_dir_all(parent).into_diagnostic()?;
     }
-    fs::write(cap_path, cap_bytes).into_diagnostic()?;
+    write_bytes_atomic(cap_path, &cap_bytes).into_diagnostic()?;
     Ok(true)
 }
 
@@ -438,27 +444,67 @@ fn cmd_extract(input: &Path, output_dir: &Path) -> miette::Result<()> {
     let input_str = input.display().to_string();
     let (_report, files) = analyze_package(&input_str, &raw).into_diagnostic()?;
 
-    fs::create_dir_all(output_dir).into_diagnostic()?;
-    let canon_root = fs::canonicalize(output_dir).into_diagnostic()?;
-
-    for f in &files {
-        let safe = sanitize_entry_path(&f.path).into_diagnostic()?;
-        let dest = ensure_no_symlink_escape(&canon_root, &safe)?;
-        let mut out_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .into_diagnostic()
-            .with_context(|| {
-                format!(
-                    "failed to create {} (refusing to overwrite)",
-                    dest.display()
-                )
-            })?;
-        std::io::Write::write_all(&mut out_file, &f.data).into_diagnostic()?;
-        println!("Extracted: {} ({} bytes)", dest.display(), f.data.len());
+    if output_dir.exists() {
+        bail!(
+            "output directory already exists (refusing to merge or overwrite): {}",
+            output_dir.display()
+        );
     }
+    let parent = output_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).into_diagnostic()?;
+    let staging = create_staging_dir(parent)?;
+    let canon_root = fs::canonicalize(&staging).into_diagnostic()?;
+
+    let result = (|| -> miette::Result<()> {
+        for f in &files {
+            let safe = sanitize_entry_path(&f.path).into_diagnostic()?;
+            let dest = ensure_no_symlink_escape(&canon_root, &safe)?;
+            let mut out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .into_diagnostic()
+                .with_context(|| {
+                    format!(
+                        "failed to create {} (refusing to overwrite)",
+                        dest.display()
+                    )
+                })?;
+            std::io::Write::write_all(&mut out_file, &f.data).into_diagnostic()?;
+            println!(
+                "Extracted: {} ({} bytes)",
+                output_dir.join(&safe).display(),
+                f.data.len()
+            );
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    fs::rename(&staging, output_dir)
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&staging);
+        })
+        .into_diagnostic()?;
     Ok(())
+}
+
+fn create_staging_dir(parent: &Path) -> miette::Result<PathBuf> {
+    let pid = std::process::id();
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(".fwbridge-extract-{pid}-{attempt}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(miette::miette!("{err}")),
+        }
+    }
+    bail!("could not create a unique extraction staging directory")
 }
 
 fn ensure_no_symlink_escape(canon_root: &Path, safe_rel: &str) -> miette::Result<PathBuf> {
@@ -685,5 +731,42 @@ fn print_warnings(compat: &CompatibilityReport) {
             WarningSeverity::Critical => "CRITICAL",
         };
         println!("  [{tag}] {}: {}", w.code, w.message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conversion_is_blocked;
+    use fwbridge_core::model::{CompatibilityReport, VersionRelation};
+
+    fn report(version_relation: VersionRelation) -> CompatibilityReport {
+        CompatibilityReport {
+            matched_device: None,
+            guid_matched: false,
+            version_relation,
+            capsule_on_disk_ready: false,
+            blocking_errors: vec!["blocked".to_owned()],
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn force_cannot_bypass_anti_rollback() {
+        assert!(conversion_is_blocked(
+            &report(VersionRelation::BelowMinimum),
+            true
+        ));
+    }
+
+    #[test]
+    fn force_can_bypass_other_compatibility_errors() {
+        assert!(!conversion_is_blocked(
+            &report(VersionRelation::Unknown),
+            true
+        ));
+        assert!(conversion_is_blocked(
+            &report(VersionRelation::Unknown),
+            false
+        ));
     }
 }
