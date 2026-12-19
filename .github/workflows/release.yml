@@ -48,7 +48,8 @@ jobs:
           BIN="target/${{ matrix.target }}/release/fwbridge"
           file "$BIN"
           if [ "${{ matrix.static }}" = "true" ]; then
-            file "$BIN" | grep -qiE "statically linked|static-pie linked"
+            FILE_INFO="$(file "$BIN")"
+            grep -qiE "statically linked|static-pie linked" <<< "$FILE_INFO"
           fi
           "$BIN" --version
           "$BIN" --help > /dev/null
@@ -75,16 +76,12 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: release-assets
-      - name: Generate SHA256SUMS
-        working-directory: release-assets
-        run: |
-          sha256sum *.tar.gz > SHA256SUMS
-          cat SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          generate_release_notes: true
+          name: ${{ github.ref_name }}
+          generate_release_notes: false
+          body_path: .github/releases/${{ github.ref_name }}.md
           fail_on_unmatched_files: true
           files: |
             release-assets/*.tar.gz
-            release-assets/SHA256SUMS
