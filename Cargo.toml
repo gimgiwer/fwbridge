@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fwbridge-core",
+    "crates/fwbridge-cli",
 ]
 
 [workspace.package]
@@ -37,6 +38,7 @@ goblin = { version = "0.10", default-features = false, features = ["pe32", "pe64
 innospect = "0.3"
 miette = { version = "7.6", features = ["fancy"] }
 nsis = "0.6"
+proptest = "1.12"
 quick-xml = "0.42"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
