@@ -8,7 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use fwbridge_core::firmware::analyze_package;
 use fwbridge_core::host::probe_host;
 use fwbridge_core::model::{
-    CompatibilityReport, FirmwareArtifact, HostProbe, PackageReport, WarningSeverity,
+    CertSummary, CertificateVerificationStatus, CompatibilityReport, FirmwareArtifact, HostProbe,
+    PackageReport, WarningSeverity,
 };
 use fwbridge_core::package::{
     CapsuleHeaderMode, PackageOptions, prepare_firmware_bin, write_bytes_atomic, write_fwupd_cab,
@@ -624,9 +625,10 @@ fn print_package_report(report: &PackageReport) {
     println!("  Containers: {:?}", report.containers);
     for cert in &report.outer_pe_certs {
         println!(
-            "  Outer Cert (unverified, display only): [{}] {} (issuer: {})",
+            "  Outer Cert: [{}] {} (issuer: {})",
             cert.source, cert.subject, cert.issuer
         );
+        print_certificate_verification(cert);
     }
     if !report.efi_tools.is_empty() {
         println!("  EFI Tools:  {}", report.efi_tools.join(", "));
@@ -665,10 +667,8 @@ fn print_artifact(cand: &FirmwareArtifact) {
             .map_or_else(|| "none".to_owned(), |g| g.to_string())
     );
     for cert in &cand.pe_certs {
-        println!(
-            "      PE Cert (unverified, display only): [{}] {}",
-            cert.source, cert.subject
-        );
+        println!("      PE Cert: [{}] {}", cert.source, cert.subject);
+        print_certificate_verification(cert);
     }
     if let Some(ins) = &cand.insyde {
         println!(
@@ -678,10 +678,8 @@ fn print_artifact(cand: &FirmwareArtifact) {
             ins.iflash_sections.join(", ")
         );
         for cert in &ins.certs {
-            println!(
-                "      Inner Cert (unverified, display only): [{}] {}",
-                cert.source, cert.subject
-            );
+            println!("      Inner Cert: [{}] {}", cert.source, cert.subject);
+            print_certificate_verification(cert);
         }
     }
     if let Some(cap) = &cand.capsule {
@@ -703,6 +701,27 @@ fn print_artifact(cand: &FirmwareArtifact) {
             fid.bios_version.as_deref().unwrap_or("?"),
             fid.build_date.as_deref().unwrap_or("?")
         );
+    }
+}
+
+fn print_certificate_verification(cert: &CertSummary) {
+    let Some(verification) = &cert.verification else {
+        println!("        Verification: unavailable");
+        return;
+    };
+    let status = match verification.status {
+        CertificateVerificationStatus::Trusted => "trusted",
+        CertificateVerificationStatus::Expired => "expired",
+        CertificateVerificationStatus::ValidUntrusted => "valid-untrusted",
+        CertificateVerificationStatus::Invalid => "invalid",
+        CertificateVerificationStatus::Unavailable => "unavailable",
+    };
+    println!("        Verification: {status} — {}", verification.reason);
+    if !verification.chain.is_empty() {
+        println!("        Chain: {}", verification.chain.join(" -> "));
+    }
+    if let Some(store) = &verification.trust_store {
+        println!("        Trust store: {store}");
     }
 }
 

@@ -17,7 +17,7 @@
 <a name="english"></a>
 ## English
 
-OEM Windows BIOS/UEFI update executable (`.exe`) to `fwupd` `.cab` and UEFI Capsule-on-Disk bridge for Linux, written in pure Rust (`#![forbid(unsafe_code)]`, zero native C dependencies, and no external `innoextract`, `7z`, or `gcab` tools).
+OEM Windows BIOS/UEFI update executable (`.exe`) to `fwupd` `.cab` and UEFI Capsule-on-Disk bridge for Linux, written in Rust with `#![forbid(unsafe_code)]` and no external `innoextract`, `7z`, or `gcab` tools.
 
 ### Contents
 
@@ -36,7 +36,7 @@ Many laptop vendors (Lenovo Legion/IdeaPad, Asus, Acer, MSI, HP, Dell) publish c
 `fwbridge` runs four stages:
 
 1. **Unpack** OEM wrapper containers recursively with strict path-traversal, entry-count, depth, and zip-bomb limits.
-2. **Inspect** firmware images, sidecar metadata (`platform.ini`, `.inf`), and embedded PE Authenticode / `BIOSCR2` certificates (display-only, not cryptographically verified).
+2. **Inspect** firmware images, sidecar metadata (`platform.ini`, `.inf`), and embedded PE Authenticode / `BIOSCR2` certificates, including local X.509 chain verification.
 3. **Verify** the selected payload read-only against the live Linux host: DMI strings, `fwupdmgr get-devices --json`, `OsIndicationsSupported`, Secure Boot and `CustomSecurity`, kernel lockdown, AC/battery state, and ESP free space.
 4. **Package** a valid `fwupd` `.cab` archive (`firmware.bin` plus AppStream `firmware.metainfo.xml` with SHA-256 content checksum) or a standalone `.cap` file.
 
@@ -46,7 +46,7 @@ Many laptop vendors (Lenovo Legion/IdeaPad, Asus, Acer, MSI, HP, Dell) publish c
 | :--- | :--- | :--- |
 | Containers | 7-Zip / 7z-SFX, Inno Setup, NSIS, ZIP / ZIP-SFX, CAB / CAB-SFX, Dell `PFS.HDR.` | Inno (`inno`) and NSIS (`nsis`) are optional Cargo features enabled by default; Dell PFS supports R1/R2 headers with zlib payloads. |
 | Firmware payloads | InsydeH2O (`$BVDT$`, `$ESRT`, `$_IFLASH_*`), UEFI `EFI_CAPSULE_HEADER` / FMP v1–v3 (`MSS1`), AMI Aptio V (`$FID`) | Scans all matching offsets and validates header sizes with checked arithmetic. |
-| Sidecars and metadata | `platform.ini`, Windows `.inf` (including `HKR,,FirmwareId` and `HKR,,FirmwareVersion`), PE Authenticode and `BIOSCR2` X.509 certificates | Handles UTF-8 / UTF-16LE BOM and inline `;` comments. Certificates are extracted for display only and are not verified. |
+| Sidecars and metadata | `platform.ini`, Windows `.inf` (including `HKR,,FirmwareId` and `HKR,,FirmwareVersion`), PE Authenticode and `BIOSCR2` X.509 certificates | Handles UTF-8 / UTF-16LE BOM and inline `;` comments. Certificate chains are checked against the local CA bundle when available. |
 | Outputs | `fwupd` `.cab` (`firmware.bin` + `firmware.metainfo.xml`), standalone `.cap`, extracted directory tree | `.cab` includes `<checksum filename="firmware.bin" target="content" type="sha256">` and supports `none` or `mszip` compression. |
 
 ### Commands and options
@@ -139,12 +139,12 @@ sudo fwupdmgr modify-config OnlyTrusted true
 - Flags `ForceFlash ALL=1` and `UpdateFactoryCopy=1` (verified against Insyde `IhisiServicesSmm` `PreservedTable2` on Lenovo `83M0`): flashing can wipe custom Secure Boot keys (`sbctl`) and EFI `BootOrder` entries while `KeepSecureBootMode` leaves Secure Boot enabled. Disable Secure Boot or prepare a `/EFI/BOOT/BOOTX64.EFI` fallback before rebooting into the flash.
 - Checks AC power and battery level even when `platform.ini` is absent. On Lenovo `83M0`, battery should be at least 30% and AC power connected; without AC, EC check `0xa3 & 0x80` silently skips `SetImage`.
 - Reminds about TPM2 PCR 0/7 changes affecting LUKS or BitLocker unsealing.
-- Certificates printed by `inspect` are extracted for display only and are not cryptographically verified against any trust store or Authenticode digest.
+- `inspect` verifies embedded X.509 signatures and reports the chain, current validity, local trust store, and failure reason. It does not verify the PE Authenticode content digest or Authenticode timestamp countersignature, so this result is a certificate-chain diagnostic rather than a complete Windows signature verdict.
 - Extraction enforces bounded byte/file/entry/depth limits against zip-bombs, rejects symlink traversal, writes into a private staging directory, and atomically publishes a new output directory. Existing output directories are rejected.
 
 ### Building from source
 
-Requires Rust `1.93` or newer (edition 2024). There are no native C dependencies, so static `musl` targets build without extra system libraries.
+Requires Rust `1.93` or newer (edition 2024). The application has no external runtime dependencies. Certificate signature verification uses `ring`, which may compile a small native crypto backend for the selected target.
 
 ```bash
 cargo build --release
@@ -162,7 +162,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution licensing terms before o
 <a name="русский"></a>
 ## Русский
 
-Утилита для переноса обновлений BIOS/UEFI из Windows-установщиков OEM (`.exe`) в пакеты `fwupd` `.cab` и UEFI Capsule-on-Disk под Linux. Написана на чистом Rust (`#![forbid(unsafe_code)]`, без нативных зависимостей на C и без внешних `innoextract`, `7z` или `gcab`).
+Утилита для переноса обновлений BIOS/UEFI из Windows-установщиков OEM (`.exe`) в пакеты `fwupd` `.cab` и UEFI Capsule-on-Disk под Linux. Написана на Rust с `#![forbid(unsafe_code)]` и без внешних утилит `innoextract`, `7z` или `gcab`.
 
 ### Содержание
 
@@ -181,7 +181,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution licensing terms before o
 `fwbridge` проходит четыре шага:
 
 1. **Распаковка** вложенных OEM-контейнеров с жёсткими лимитами на обход путей, число записей, глубину рекурсии и защиту от zip-бомб.
-2. **Анализ** образов прошивки, сопроводительных файлов (`platform.ini`, `.inf`) и встроенных сертификатов PE Authenticode / `BIOSCR2` (только для отображения, без криптографической проверки).
+2. **Анализ** образов прошивки, сопроводительных файлов (`platform.ini`, `.inf`) и встроенных сертификатов PE Authenticode / `BIOSCR2`, включая локальную проверку цепочки X.509.
 3. **Проверка** выбранного образа в режиме только для чтения на текущем хосте Linux: DMI, `fwupdmgr get-devices --json`, `OsIndicationsSupported`, Secure Boot и `CustomSecurity`, `kernel_lockdown`, питание от сети, заряд батареи и свободное место на ESP.
 4. **Упаковка** валидного архива `fwupd` `.cab` (`firmware.bin` плюс AppStream `firmware.metainfo.xml` с SHA-256 контрольной суммой содержимого) либо отдельного `.cap`.
 
@@ -191,7 +191,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution licensing terms before o
 | :--- | :--- | :--- |
 | Контейнеры | 7-Zip / 7z-SFX, Inno Setup, NSIS, ZIP / ZIP-SFX, CAB / CAB-SFX, Dell `PFS.HDR.` | Inno (`inno`) и NSIS (`nsis`) вынесены в Cargo-фичи и включены по умолчанию; Dell PFS поддерживает заголовки R1/R2 со сжатием zlib. |
 | Образы прошивки | InsydeH2O (`$BVDT$`, `$ESRT`, `$_IFLASH_*`), UEFI `EFI_CAPSULE_HEADER` / FMP v1–v3 (`MSS1`), AMI Aptio V (`$FID`) | Перебирает все найденные сигнатуры и проверяет смещения и размеры заголовков без переполнений. |
-| Метаданные и подписи | `platform.ini`, Windows `.inf` (включая `HKR,,FirmwareId` и `HKR,,FirmwareVersion`), сертификаты PE Authenticode и `BIOSCR2` X.509 | Поддерживаются BOM UTF-8 / UTF-16LE и строчные комментарии `;`. Сертификаты выводятся только для справки и не проверяются. |
+| Метаданные и подписи | `platform.ini`, Windows `.inf` (включая `HKR,,FirmwareId` и `HKR,,FirmwareVersion`), сертификаты PE Authenticode и `BIOSCR2` X.509 | Поддерживаются BOM UTF-8 / UTF-16LE и строчные комментарии `;`. Цепочки сертификатов проверяются по локальному CA bundle, если он доступен. |
 | Выходные файлы | `fwupd` `.cab` (`firmware.bin` + `firmware.metainfo.xml`), отдельный `.cap`, дерево распакованных файлов | В `.cab` пишется `<checksum filename="firmware.bin" target="content" type="sha256">`; сжатие `none` или `mszip`. |
 
 ### Команды и флаги
@@ -284,7 +284,7 @@ sudo fwupdmgr modify-config OnlyTrusted true
 - Отмечает `ForceFlash ALL=1` и `UpdateFactoryCopy=1` (подтверждено разбором `IhisiServicesSmm` / `PreservedTable2` на Lenovo `83M0`): прошивка способна стереть пользовательские ключи Secure Boot (`sbctl`) и записи EFI `BootOrder`, при этом `KeepSecureBootMode` оставит Secure Boot включённым. Перед перезагрузкой нужно отключить Secure Boot либо подготовить fallback `/EFI/BOOT/BOOTX64.EFI`.
 - Проверяет питание от сети и уровень заряда батареи даже при отсутствии `platform.ini`. На Lenovo `83M0` заряд должен быть не ниже 30% с подключённым блоком питания; без AC проверка EC `0xa3 & 0x80` молча пропустит `SetImage`.
 - Напоминает об изменении TPM2 PCR 0/7, влияющем на автоматическую расшифровку LUKS и BitLocker.
-- Сертификаты в выводе `inspect` извлекаются только для просмотра и не проверяются криптографически по хранилищу доверия или дайджесту Authenticode.
+- `inspect` проверяет криптографические подписи X.509 и показывает цепочку, текущий срок действия, локальное хранилище доверия и причину ошибки. Дайджест содержимого PE Authenticode и countersignature временной метки пока не проверяются, поэтому это диагностика цепочки сертификатов, а не полный вердикт подписи Windows.
 - Распаковщик ограничивает объём данных, число файлов/записей и глубину вложенности, блокирует обход путей через симлинки и создаёт файлы через `create_new(true)` без молчаливой перезаписи.
 
 ### Сборка из исходников

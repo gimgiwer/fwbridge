@@ -36,6 +36,26 @@ pub struct UnpackedFile {
     pub container_trail: Vec<ContainerKind>,
 }
 
+/// Result of checking a certificate against the local trust store and embedded chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CertificateVerificationStatus {
+    Trusted,
+    Expired,
+    ValidUntrusted,
+    Invalid,
+    Unavailable,
+}
+
+/// Diagnostic details for certificate chain verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateVerification {
+    pub status: CertificateVerificationStatus,
+    pub reason: String,
+    pub chain: Vec<String>,
+    pub trust_store: Option<String>,
+}
+
 /// X.509 certificate summary extracted from PE Authenticode or Insyde BIOSCR2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertSummary {
@@ -44,6 +64,7 @@ pub struct CertSummary {
     pub issuer: String,
     pub not_before: String,
     pub not_after: String,
+    pub verification: Option<CertificateVerification>,
 }
 
 /// `InsydeH2O` `$BVDT$` and `$_IFLASH_*` metadata.

@@ -47,7 +47,7 @@ sha2 = "0.11"
 thiserror = "2.0"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 uuid = { version = "1.29", features = ["serde"] }
-x509-parser = "0.18"
+x509-parser = { version = "0.18", features = ["verify"] }
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 
 [profile.release]
