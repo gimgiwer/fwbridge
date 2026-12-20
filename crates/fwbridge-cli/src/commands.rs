@@ -260,11 +260,10 @@ fn validate_version_string(format: &str, version: &str) -> miette::Result<()> {
             }),
         _ => false,
     };
-    if valid {
-        Ok(())
-    } else {
-        bail!("version '{version}' is invalid for format '{format}'")
+    if !valid {
+        bail!("version '{version}' is invalid for format '{format}'");
     }
+    Ok(())
 }
 
 fn dotted_decimal_version(version: &str, expected_parts: Option<usize>) -> bool {

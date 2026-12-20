@@ -393,7 +393,7 @@ fn minimum_supported_version_is_inclusive() {
     let mut host = sample_host(guid);
     host.esrt_devices[0].version_lowest_raw = Some(42);
     let result = evaluate_compatibility(&sample_report(&artifact, None), &artifact, &host);
-    assert!(result.blocking_errors.is_empty());
+    assert_eq!(result.blocking_errors, Vec::<String>::new());
     assert_eq!(result.version_relation, VersionRelation::Downgrade);
 }
 
