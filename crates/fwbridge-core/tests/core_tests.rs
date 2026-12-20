@@ -376,6 +376,44 @@ fn compatibility_covers_all_verdicts_and_risk_warnings() {
 }
 
 #[test]
+fn minimum_version_applies_even_without_current_version() {
+    let guid = sample_guid();
+    let artifact = sample_artifact(Some(guid), Some(1));
+    let mut host = sample_host(guid);
+    host.esrt_devices[0].version_raw = None;
+    let result = evaluate_compatibility(&sample_report(&artifact, None), &artifact, &host);
+    assert_eq!(result.version_relation, VersionRelation::BelowMinimum);
+    assert!(!result.force_override_allowed());
+}
+
+#[test]
+fn minimum_supported_version_is_inclusive() {
+    let guid = sample_guid();
+    let artifact = sample_artifact(Some(guid), Some(42));
+    let mut host = sample_host(guid);
+    host.esrt_devices[0].version_lowest_raw = Some(42);
+    let result = evaluate_compatibility(&sample_report(&artifact, None), &artifact, &host);
+    assert!(result.blocking_errors.is_empty());
+    assert_eq!(result.version_relation, VersionRelation::Downgrade);
+}
+
+#[test]
+fn missing_esrt_blocks_host_conversion() {
+    let artifact = sample_artifact(Some(sample_guid()), Some(1));
+    let no_esrt = evaluate_compatibility(
+        &sample_report(&artifact, None),
+        &artifact,
+        &HostProbe::default(),
+    );
+    assert!(
+        no_esrt
+            .blocking_errors
+            .iter()
+            .any(|error| error.contains("no ESRT"))
+    );
+}
+
+#[test]
 fn parses_dell_pfs_v1_and_v2_anchored_entries() {
     let mut pfs = Vec::new();
     pfs.extend_from_slice(b"PFS.HDR.");

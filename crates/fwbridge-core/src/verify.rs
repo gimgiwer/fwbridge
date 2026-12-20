@@ -27,6 +27,9 @@ pub fn evaluate_compatibility(
                 .to_owned(),
         );
     } else if host.esrt_devices.is_empty() {
+        blocking_errors.push(
+            "no ESRT / uefi_capsule devices were detected on this host; use --no-host for offline packaging or --force to override".to_owned(),
+        );
         warnings.push(RiskWarning {
             code: "NO_HOST_ESRT_DEVICES".to_owned(),
             severity: WarningSeverity::Caution,
@@ -82,23 +85,21 @@ fn compute_version_relation(
     artifact: &FirmwareArtifact,
     matched_device: Option<&crate::model::EsrtDevice>,
 ) -> VersionRelation {
-    match (
-        artifact.esrt_version.map(u64::from),
-        matched_device.and_then(|d| d.version_raw),
-        matched_device.and_then(|d| d.version_lowest_raw),
-    ) {
-        (Some(new_v), Some(cur_v), lowest_opt) => {
-            if lowest_opt.is_some_and(|min_v| new_v < min_v) {
-                VersionRelation::BelowMinimum
-            } else if new_v > cur_v {
-                VersionRelation::Upgrade
-            } else if new_v == cur_v {
-                VersionRelation::SameVersion
-            } else {
-                VersionRelation::Downgrade
-            }
-        }
-        _ => VersionRelation::Unknown,
+    let (Some(version), Some(device)) = (artifact.esrt_version.map(u64::from), matched_device)
+    else {
+        return VersionRelation::Unknown;
+    };
+    if device
+        .version_lowest_raw
+        .is_some_and(|minimum| version < minimum)
+    {
+        return VersionRelation::BelowMinimum;
+    }
+    match device.version_raw {
+        Some(current) if version > current => VersionRelation::Upgrade,
+        Some(current) if version == current => VersionRelation::SameVersion,
+        Some(_) => VersionRelation::Downgrade,
+        None => VersionRelation::Unknown,
     }
 }
 
