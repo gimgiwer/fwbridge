@@ -1,4 +1,5 @@
 pub mod capsule;
+mod certificate;
 pub mod insyde;
 pub mod pe_sig;
 pub mod sidecar;
