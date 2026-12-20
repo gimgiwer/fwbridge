@@ -225,10 +225,7 @@ pub(crate) fn print_convert_summary(
     println!("Next steps (non-destructive verification first):");
     println!("  fwupdmgr get-details {}", args.output.display());
     println!();
-    println!("To stage via fwupd (requires root, AC power, and reboot):");
-    println!("  # Option A (temporary OnlyTrusted toggle):");
-    println!("  sudo fwupdmgr modify-config OnlyTrusted false");
-    println!("  sudo fwupdmgr install {}", args.output.display());
-    println!("  sudo fwupdmgr modify-config OnlyTrusted true");
-    println!("  # Option B (keep OnlyTrusted=true with local JCat CA in /etc/pki/fwupd/)");
+    println!("To stage a local CAB via fwupd (requires root, AC power, and reboot):");
+    println!("  sudo fwupdmgr local-install {}", args.output.display());
+    println!("If OnlyTrusted rejects this unsigned archive, add a trusted local JCat signature.");
 }

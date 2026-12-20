@@ -111,10 +111,10 @@ fwupdtool get-details firmware.cab
 #### 5. Stage through fwupd
 
 ```bash
-fwupdmgr install firmware.cab
+fwupdmgr local-install firmware.cab
 ```
 
-`fwbridge` stops before this step. `fwupd` validates the archive, schedules the update, and the platform firmware performs the update after reboot.
+`local-install` is the fwupd command for a local CAB. `fwbridge` stops before this step. `fwupd` validates the archive, schedules the update, and the platform firmware performs the update after reboot.
 
 ### Safety model
 
