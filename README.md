@@ -128,16 +128,17 @@ fwupdmgr install firmware.cab
 
 ### Build from source
 
-Requires Rust `1.93` or newer with edition 2024.
+The project uses stable Rust (edition 2024) and supports Rust `1.93` or newer.
 
 ```bash
-cargo build --release
+rustup update stable
+cargo build --locked --release
 # binary: target/release/fwbridge
 ```
 
 The release profile uses thin LTO, one codegen unit, symbol stripping, and abort-on-panic. Optional unpackers can be selected with `--no-default-features`, `--features inno`, or `--features nsis`. The default feature set enables both optional unpackers.
 
-GitHub Actions runs formatting, Clippy, tests, doctests, the feature matrix, `cargo-deny`, `cargo-audit`, and coverage checks on Rust `1.93.0` and stable. Tags matching `v*` build `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl` release binaries.
+GitHub Actions runs formatting, Clippy, tests, doctests, the feature matrix, `cargo-deny`, `cargo-audit`, and coverage checks on stable Rust. Tags matching `v*` build `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl` release binaries.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution licensing terms before opening a pull request.
 
