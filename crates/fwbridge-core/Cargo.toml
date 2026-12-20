@@ -3,6 +3,7 @@ name = "fwbridge-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 description = "Pure-Rust library to unpack OEM Windows BIOS/UEFI installers, verify host ESRT compatibility, and package fwupd .cab updates"
 
