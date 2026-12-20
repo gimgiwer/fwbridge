@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-fwbridge-core = { version = "0.1.0", path = "../fwbridge-core" }
+fwbridge-core = { version = "0.2.0", path = "../fwbridge-core" }
 miette.workspace = true
 serde.workspace = true
 serde_json.workspace = true

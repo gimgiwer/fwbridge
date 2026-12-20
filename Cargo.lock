@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "fwbridge-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cab",
  "clap",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "fwbridge-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cab",
  "flate2",
