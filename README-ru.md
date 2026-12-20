@@ -54,7 +54,7 @@ Linux-утилита для переноса OEM-обновлений BIOS/UEFI 
 | :--- | :--- | :--- |
 | `fwbridge probe` | Читает DMI, ESRT, Capsule-on-Disk, Secure Boot, lockdown, питание, батарею и состояние ESP. | `--json` |
 | `fwbridge inspect <input>` | Распаковывает и анализирует `.exe`, `.fd` или `.cap` без изменения хоста. | `--json`, `--no-host` |
-| `fwbridge convert <input> -o <output>` | Проверяет образ и собирает архив `fwupd` `.cab`, при необходимости создавая отдельную капсулу. | `--candidate`, `--guid`, `--fw-version`, `--version-format`, `--vendor`, `--capsule-header none|bytes28|bytes4096`, `--capsule-flags`, `--compress none|mszip`, `--emit-capsule`, `--no-host`, `--force` |
+| `fwbridge convert <input> -o <output>` | Проверяет образ и собирает архив `fwupd` `.cab`, при необходимости создавая отдельную капсулу. | `--candidate`, `--guid`, `--fw-version`, `--version-format number\|quad\|triplet\|pair\|hex`, `--vendor`, `--capsule-header none\|bytes28\|bytes4096`, `--capsule-flags`, `--compress none\|mszip`, `--emit-capsule`, `--no-host`, `--force` |
 | `fwbridge extract <input> -o <dir>` | Записывает распакованные образы, метаданные и EFI-утилиты в новый каталог. | `-o, --output` |
 
 ### Пакеты Arch Linux
@@ -114,7 +114,9 @@ fwupdmgr install firmware.cab
 
 ### Модель безопасности
 
-- Конвертация завершается ошибкой при несовпадении ESRT GUID или версии ниже минимальной. `--force` может обойти несовпадение GUID, но не отключает anti-rollback. `--guid` применяется до проверки совместимости.
+- Если в пакете несколько образов, `inspect` и `convert` ищут единственное совпадение по ESRT. При неоднозначном выборе `inspect` возвращает `compatibility: null`, а для `convert` нужно указать уникальный путь или его окончание через `--candidate`.
+- Диагностика сертификатов проверяет подписи в цепочке до доверенного корневого сертификата из локального хранилища. Хеш файла и метка времени Authenticode не проверяются.
+- Конвертация завершается ошибкой при несовпадении ESRT GUID, отсутствии ESRT-устройств или версии ниже минимальной. `--force` может обойти ошибки совместимости, кроме anti-rollback. Для сборки без проверки хоста используй `--no-host`. `--guid` применяется до проверки совместимости.
 - Питание от сети и заряд батареи проверяются даже без `platform.ini`. Для Lenovo `83M0` путь обновления требует подключённый блок питания и заряд не менее 30%.
 - `ForceFlash ALL=1` и `UpdateFactoryCopy=1` на некоторых прошивках Lenovo могут сбросить пользовательские ключи Secure Boot и записи EFI `BootOrder`. Перед перезагрузкой подготовь fallback `/EFI/BOOT/BOOTX64.EFI` и внимательно проверь предупреждение.
 - Изменения TPM2 PCR 0/7 могут повлиять на автоматическую разблокировку LUKS или BitLocker.

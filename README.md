@@ -58,7 +58,7 @@ Many laptop vendors publish BIOS updates as Windows `.exe` installers instead of
 | :--- | :--- | :--- |
 | `fwbridge probe` | Read local DMI, ESRT, Capsule-on-Disk, Secure Boot, lockdown, AC/battery, and ESP state. | `--json` |
 | `fwbridge inspect <input>` | Unpack and inspect an `.exe`, `.fd`, or `.cap` without changing the host. | `--json`, `--no-host` |
-| `fwbridge convert <input> -o <output>` | Verify and package a payload as a `fwupd` `.cab`, with an optional standalone capsule. | `--candidate`, `--guid`, `--fw-version`, `--version-format`, `--vendor`, `--capsule-header none|bytes28|bytes4096`, `--capsule-flags`, `--compress none|mszip`, `--emit-capsule`, `--no-host`, `--force` |
+| `fwbridge convert <input> -o <output>` | Verify and package a payload as a `fwupd` `.cab`, with an optional standalone capsule. | `--candidate`, `--guid`, `--fw-version`, `--version-format number\|quad\|triplet\|pair\|hex`, `--vendor`, `--capsule-header none\|bytes28\|bytes4096`, `--capsule-flags`, `--compress none\|mszip`, `--emit-capsule`, `--no-host`, `--force` |
 | `fwbridge extract <input> -o <dir>` | Write unpacked payloads, metadata, and EFI tools to a new directory. | `-o, --output` |
 
 ### Arch Linux packages
@@ -118,7 +118,9 @@ fwupdmgr install firmware.cab
 
 ### Safety model
 
-- Conversion refuses an ESRT GUID mismatch or a version below the device minimum. `--force` can override a GUID mismatch, but it never bypasses anti-rollback. `--guid` is applied before compatibility evaluation.
+- When a package contains several images, `inspect` and `convert` look for a unique ESRT match. If the choice is ambiguous, `inspect` leaves `compatibility` unset and `convert` requires `--candidate` with a unique path or suffix.
+- Certificate diagnostics check signatures along a path to a local trust anchor. They do not verify the Authenticode file digest or timestamp.
+- Conversion refuses an ESRT GUID mismatch, an unavailable ESRT device list, or a version below the device minimum. `--force` can override compatibility errors except anti-rollback. Use `--no-host` for deliberate offline packaging. `--guid` is applied before compatibility evaluation.
 - The tool checks AC power and battery level even when `platform.ini` is missing. Lenovo `83M0` requires AC power and at least 30% battery for the platform update path.
 - `ForceFlash ALL=1` and `UpdateFactoryCopy=1` can reset custom Secure Boot keys and EFI `BootOrder` entries on affected Lenovo firmware. Prepare a fallback `/EFI/BOOT/BOOTX64.EFI` and review the warning before rebooting.
 - TPM2 PCR 0/7 changes can affect automatic LUKS or BitLocker unlocking.
