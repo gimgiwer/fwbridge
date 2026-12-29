@@ -151,7 +151,7 @@ pub fn build_metainfo_xml_with_checksum(
     opts: &PackageOptions,
     firmware_sha256: Option<&str>,
 ) -> Result<String> {
-    let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
+    let mut writer = Writer::new_with_indent(Vec::new(), ' ', 2);
     writer
         .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))
         .map_err(|e| FwBridgeError::Package(e.to_string()))?;

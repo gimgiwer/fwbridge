@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-fwbridge-core = { version = "0.3.0", path = "../fwbridge-core" }
+fwbridge-core = { version = "0.3.1", path = "../fwbridge-core" }
 miette.workspace = true
 rustix.workspace = true
 serde.workspace = true
