@@ -7,6 +7,9 @@ use uuid::Uuid;
 
 use crate::model::{DmiInfo, EsrtDevice, HostProbe};
 
+const DF_PATH: &str = "/usr/bin/df";
+const FWUPDMGR_PATH: &str = "/usr/bin/fwupdmgr";
+
 const OS_INDICATIONS_SUPPORTED_VAR: &str =
     "/sys/firmware/efi/efivars/OsIndicationsSupported-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const SECURE_BOOT_VAR: &str =
@@ -170,7 +173,7 @@ fn read_esp_space() -> (Option<String>, Option<u64>) {
     let Some(esp) = found_esp else {
         return (None, None);
     };
-    if let Ok(out) = Command::new("df")
+    if let Ok(out) = Command::new(DF_PATH)
         .args(["-B1", "--output=avail", esp])
         .output()
         && out.status.success()
@@ -249,7 +252,7 @@ pub fn parse_fwupdmgr_json(raw: &[u8]) -> Vec<EsrtDevice> {
 }
 
 fn read_fwupdmgr_esrt() -> Vec<EsrtDevice> {
-    let Ok(out) = Command::new("fwupdmgr")
+    let Ok(out) = Command::new(FWUPDMGR_PATH)
         .args(["get-devices", "--json"])
         .output()
     else {

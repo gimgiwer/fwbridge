@@ -1,6 +1,6 @@
 use fwbridge_core::model::{
-    CertSummary, CertificateVerificationStatus, CompatibilityReport, FirmwareArtifact, HostProbe,
-    PackageReport, WarningSeverity,
+    AuthenticodeDigest, CertSummary, CertificateVerificationStatus, CompatibilityReport,
+    ContainerKind, FirmwareArtifact, HostProbe, PackageReport, WarningSeverity,
 };
 use fwbridge_core::package::PackageOptions;
 
@@ -76,6 +76,12 @@ pub(crate) fn print_package_report(report: &PackageReport) {
         );
         print_certificate_verification(cert);
     }
+    if let Some(status) = report.outer_pe_authenticode_digest {
+        println!(
+            "  Outer Authenticode digest: {}",
+            digest_description(status)
+        );
+    }
     if !report.efi_tools.is_empty() {
         println!("  EFI Tools:  {}", report.efi_tools.join(", "));
     }
@@ -112,6 +118,9 @@ fn print_artifact(cand: &FirmwareArtifact) {
         cand.esrt_guid
             .map_or_else(|| "none".to_owned(), |g| g.to_string())
     );
+    if let Some(status) = cand.authenticode_digest {
+        println!("      Authenticode digest: {}", digest_description(status));
+    }
     for cert in &cand.pe_certs {
         println!("      PE Cert: [{}] {}", cert.source, cert.subject);
         print_certificate_verification(cert);
@@ -152,7 +161,7 @@ fn print_artifact(cand: &FirmwareArtifact) {
 
 fn print_certificate_verification(cert: &CertSummary) {
     let Some(verification) = &cert.verification else {
-        println!("        Verification: unavailable");
+        println!("        X.509 chain: unavailable");
         return;
     };
     let status = match verification.status {
@@ -162,7 +171,7 @@ fn print_certificate_verification(cert: &CertSummary) {
         CertificateVerificationStatus::Invalid => "invalid",
         CertificateVerificationStatus::Unavailable => "unavailable",
     };
-    println!("        Verification: {status} — {}", verification.reason);
+    println!("        X.509 chain: {status} — {}", verification.reason);
     if !verification.chain.is_empty() {
         println!("        Chain: {}", verification.chain.join(" -> "));
     }
@@ -199,6 +208,34 @@ fn print_warnings(compat: &CompatibilityReport) {
     }
 }
 
+fn digest_description(status: AuthenticodeDigest) -> &'static str {
+    match status {
+        AuthenticodeDigest::Match => "matches (signer not verified)",
+        AuthenticodeDigest::Mismatch => "mismatch (contents differ from the embedded digest)",
+        AuthenticodeDigest::Unsigned => "unsigned (no PE certificate table)",
+        AuthenticodeDigest::Unavailable => "unavailable (malformed or unsupported PE or signature)",
+    }
+}
+
+pub(crate) fn print_digest_warnings(report: &PackageReport, artifact: &FirmwareArtifact) {
+    let outer = if report.containers == [ContainerKind::Raw] {
+        None
+    } else {
+        report.outer_pe_authenticode_digest
+    };
+    let payload = artifact.authenticode_digest;
+    for (label, status) in [("outer PE", outer), ("payload", payload)] {
+        if let Some(digest) = status
+            && digest != AuthenticodeDigest::Match
+        {
+            eprintln!(
+                "warning: {label} Authenticode digest: {}",
+                digest_description(digest)
+            );
+        }
+    }
+}
+
 pub(crate) fn print_convert_summary(
     args: &ConvertArgs,
     artifact: &FirmwareArtifact,
@@ -222,10 +259,6 @@ pub(crate) fn print_convert_summary(
         print_warnings(c);
     }
     println!();
-    println!("Next steps (non-destructive verification first):");
+    println!("Review the CAB metadata before use:");
     println!("  fwupdmgr get-details {}", args.output.display());
-    println!();
-    println!("To stage a local CAB via fwupd (requires root, AC power, and reboot):");
-    println!("  sudo fwupdmgr local-install {}", args.output.display());
-    println!("If OnlyTrusted rejects this unsigned archive, add a trusted local JCat signature.");
 }

@@ -17,8 +17,11 @@ nsis = ["dep:nsis"]
 
 [dependencies]
 cab.workspace = true
+authenticode.workspace = true
+const-oid.workspace = true
+object.workspace = true
+sha1.workspace = true
 flate2.workspace = true
-goblin.workspace = true
 innospect = { workspace = true, optional = true }
 nsis = { workspace = true, optional = true }
 quick-xml.workspace = true

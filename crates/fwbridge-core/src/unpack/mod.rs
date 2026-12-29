@@ -85,19 +85,21 @@ pub fn sanitize_entry_path(raw: &str) -> Result<String> {
 /// Returns the byte offset of the PE overlay (end of the last physical section), if `data` is a PE.
 #[must_use]
 pub fn pe_overlay_offset(data: &[u8]) -> Option<usize> {
-    let pe = goblin::pe::PE::parse(data).ok()?;
-    let mut max_end = 0usize;
-    for sec in &pe.sections {
-        let end = (sec.pointer_to_raw_data as usize).saturating_add(sec.size_of_raw_data as usize);
-        if end > max_end {
-            max_end = end;
-        }
-    }
-    if max_end > 0 && max_end <= data.len() {
-        Some(max_end)
-    } else {
-        None
-    }
+    use object::LittleEndian as LE;
+    use object::read::pe::{PeFile32, PeFile64};
+
+    let sections = PeFile64::parse(data)
+        .map(|pe| pe.section_table())
+        .or_else(|_| PeFile32::parse(data).map(|pe| pe.section_table()))
+        .ok()?;
+    sections
+        .iter()
+        .map(|section| {
+            let start = section.pointer_to_raw_data.get(LE) as usize;
+            start.saturating_add(section.size_of_raw_data.get(LE) as usize)
+        })
+        .max()
+        .filter(|&end| end > 0 && end <= data.len())
 }
 
 /// Recursively unpacks an OEM container or returns the raw file when no container matches.
@@ -203,6 +205,26 @@ fn is_archive_candidate(path: &str, data: &[u8]) -> bool {
     data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
         || data.starts_with(b"PK\x03\x04")
         || data.starts_with(b"MSCF")
+}
+
+// Bound the number and cumulative input size of speculative parses per format.
+fn sfx_slices<'a>(data: &'a [u8], overlay: usize, magic: &[u8]) -> impl Iterator<Item = &'a [u8]> {
+    const MAX_PROBES: usize = 8;
+    let mut remaining = 512 * 1024 * 1024usize;
+    let mut region = &data[overlay..];
+    let mut offsets = find_all_subslice_offsets(region, magic);
+    if offsets.is_empty() && overlay != 0 {
+        region = data;
+        offsets = find_all_subslice_offsets(region, magic);
+    }
+    offsets
+        .into_iter()
+        .take(MAX_PROBES)
+        .map_while(move |offset| {
+            let slice = &region[offset..];
+            remaining = remaining.checked_sub(slice.len())?;
+            Some(slice)
+        })
 }
 
 fn try_extract_container(

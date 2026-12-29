@@ -1,94 +1,95 @@
+use authenticode::{
+    AttributeCertificateIterator, AuthenticodeSignature, PeTrait, WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+    authenticode_digest,
+};
+use const_oid::db::rfc5912::{ID_SHA_1, ID_SHA_256, ID_SHA_384, ID_SHA_512};
+use object::read::pe::{PeFile32, PeFile64};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::certificate::summarize_certificates;
-use crate::model::CertSummary;
+use crate::model::{AuthenticodeDigest, CertSummary};
 
 const MAX_EMBEDDED_CERTIFICATES: usize = 64;
 
-/// Extracts X.509 certificate summaries from a PE file's `WIN_CERTIFICATE` Authenticode table.
+/// Extracts X.509 certificate summaries from the PE certificate table.
 #[must_use]
 pub fn extract_pe_certs(pe_bytes: &[u8], source_label: &str) -> Vec<CertSummary> {
-    let mut certs = Vec::new();
-    for pkcs7 in find_pe_authenticode_blobs(pe_bytes) {
-        collect_certificates(pkcs7, &mut certs);
-    }
-    summarize_certificates(&certs, source_label)
+    inspect_pe(pe_bytes, source_label).0
 }
 
-fn find_pe_authenticode_blobs(data: &[u8]) -> Vec<&[u8]> {
-    let mut blobs = Vec::new();
-    if data.len() < 0x40 || !data.starts_with(b"MZ") {
-        return blobs;
+pub(super) fn inspect_pe(
+    data: &[u8],
+    label: &str,
+) -> (Vec<CertSummary>, Option<AuthenticodeDigest>) {
+    if !data.starts_with(b"MZ") {
+        return (Vec::new(), None);
     }
-    let pe_off = u32::from_le_bytes([data[0x3c], data[0x3d], data[0x3e], data[0x3f]]) as usize;
-    let Some(opt_off) = pe_off.checked_add(24) else {
-        return blobs;
+    let mut certs = Vec::new();
+    let status = if let Ok(pe) = PeFile64::parse(data) {
+        inspect_table(&pe, &mut certs, label)
+    } else if let Ok(pe) = PeFile32::parse(data) {
+        inspect_table(&pe, &mut certs, label)
+    } else {
+        AuthenticodeDigest::Unavailable
     };
-    if opt_off.checked_add(2).is_none_or(|e| e > data.len())
-        || &data[pe_off..opt_off - 20] != b"PE\0\0"
-    {
-        return blobs;
-    }
-    let magic = u16::from_le_bytes([data[opt_off], data[opt_off + 1]]);
-    let sec_dir_off = match magic {
-        0x010b => opt_off.saturating_add(128), // PE32
-        0x020b => opt_off.saturating_add(144), // PE32+
-        _ => return blobs,
+    (certs, Some(status))
+}
+
+fn inspect_table(
+    pe: &dyn PeTrait,
+    summaries: &mut Vec<CertSummary>,
+    label: &str,
+) -> AuthenticodeDigest {
+    use AuthenticodeDigest::{Unavailable, Unsigned};
+    let entries = match AttributeCertificateIterator::new(pe) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return Unsigned,
+        Err(_) => return Unavailable,
     };
-    if sec_dir_off.checked_add(8).is_none_or(|e| e > data.len()) {
-        return blobs;
+    let mut certs = Vec::new();
+    let mut signature = None;
+    for entry in entries {
+        let Ok(entry) = entry else { return Unavailable };
+        if entry.certificate_type == WIN_CERT_TYPE_PKCS_SIGNED_DATA {
+            collect_certificates(entry.data, &mut certs);
+            if signature.is_none() {
+                signature = Some(entry);
+            }
+        }
     }
-    let table_off = u32::from_le_bytes([
-        data[sec_dir_off],
-        data[sec_dir_off + 1],
-        data[sec_dir_off + 2],
-        data[sec_dir_off + 3],
-    ]) as usize;
-    let table_len = u32::from_le_bytes([
-        data[sec_dir_off + 4],
-        data[sec_dir_off + 5],
-        data[sec_dir_off + 6],
-        data[sec_dir_off + 7],
-    ]) as usize;
+    *summaries = summarize_certificates(&certs, label);
+    signature
+        .and_then(|entry| entry.get_authenticode_signature().ok())
+        .and_then(|signature| compare_digest(pe, &signature))
+        .unwrap_or(Unavailable)
+}
 
-    let Some(table_end) = table_off.checked_add(table_len) else {
-        return blobs;
-    };
-    if table_off == 0 || table_len < 8 || table_end > data.len() {
-        return blobs;
+fn compare_digest(
+    pe: &dyn PeTrait,
+    signature: &AuthenticodeSignature,
+) -> Option<AuthenticodeDigest> {
+    fn matches<D: Digest + sha2::digest::Update>(
+        pe: &dyn PeTrait,
+        expected: &[u8],
+    ) -> Option<bool> {
+        let mut hash = D::new();
+        authenticode_digest(pe, &mut hash).ok()?;
+        Some(&hash.finalize()[..] == expected)
     }
-
-    // Walk 8-byte-aligned WIN_CERTIFICATE entries: dwLength(u32), wRevision(u16), wCertificateType(u16).
-    let mut cur = table_off;
-    while let Some(hdr_end) = cur.checked_add(8)
-        && hdr_end <= table_end
-    {
-        let dw_len =
-            u32::from_le_bytes([data[cur], data[cur + 1], data[cur + 2], data[cur + 3]]) as usize;
-        let cert_type = u16::from_le_bytes([data[cur + 6], data[cur + 7]]);
-        if dw_len < 8 {
-            break;
-        }
-        let Some(rec_end) = cur.checked_add(dw_len) else {
-            break;
-        };
-        if rec_end > table_end {
-            break;
-        }
-        if cert_type == 0x0002 {
-            blobs.push(&data[hdr_end..rec_end]);
-        }
-        let aligned = (dw_len + 7) & !7;
-        let Some(next) = cur.checked_add(aligned) else {
-            break;
-        };
-        if next <= cur {
-            break;
-        }
-        cur = next;
-    }
-
-    blobs
+    let expected = signature.digest();
+    let equal = match signature.digest_algorithm().oid {
+        ID_SHA_1 => matches::<sha1::Sha1>(pe, expected),
+        ID_SHA_256 => matches::<Sha256>(pe, expected),
+        ID_SHA_384 => matches::<Sha384>(pe, expected),
+        ID_SHA_512 => matches::<Sha512>(pe, expected),
+        _ => None,
+    }?;
+    Some(if equal {
+        AuthenticodeDigest::Match
+    } else {
+        AuthenticodeDigest::Mismatch
+    })
 }
 
 /// Scans a DER-encoded PKCS#7 / CMS blob and extracts embedded X.509 certificates.
@@ -142,6 +143,52 @@ fn parse_der_long_len(slice: &[u8]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_status_distinguishes_non_pe_and_invalid_pe() {
+        assert_eq!(inspect_pe(b"not a PE", "test").1, None);
+
+        let mut malformed_pe = vec![0; 64];
+        malformed_pe[..2].copy_from_slice(b"MZ");
+        assert_eq!(
+            inspect_pe(&malformed_pe, "test").1,
+            Some(AuthenticodeDigest::Unavailable)
+        );
+    }
+
+    // Synthetic PE32 with one padded data section and no real signer.
+    const TEST_PE: &[u8] = include_bytes!("../../tests/fixtures/pe-digest.bin");
+
+    #[test]
+    fn digest_tracks_section_content_but_excludes_pe_checksum() {
+        for fixture in [
+            include_bytes!("../../tests/fixtures/pe-sha1.bin").as_slice(),
+            TEST_PE,
+            include_bytes!("../../tests/fixtures/pe-sha384.bin"),
+            include_bytes!("../../tests/fixtures/pe-sha512.bin"),
+        ] {
+            let mut pe = fixture.to_vec();
+            pe[216] ^= 1; // OptionalHeader.CheckSum
+            assert_eq!(inspect_pe(&pe, "test").1, Some(AuthenticodeDigest::Match));
+            pe[512] ^= 1;
+            assert_eq!(
+                inspect_pe(&pe, "test").1,
+                Some(AuthenticodeDigest::Mismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_win_certificate_lengths_without_panicking() {
+        let mut pe = TEST_PE.to_vec();
+        for length in [0u32, 7, 1024, u32::MAX] {
+            pe[1024..1028].copy_from_slice(&length.to_le_bytes());
+            assert_eq!(
+                inspect_pe(&pe, "test").1,
+                Some(AuthenticodeDigest::Unavailable)
+            );
+        }
+    }
 
     #[test]
     fn only_identical_certificates_are_deduplicated() -> Result<(), Box<dyn std::error::Error>> {

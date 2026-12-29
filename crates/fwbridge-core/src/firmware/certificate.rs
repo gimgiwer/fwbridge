@@ -144,10 +144,11 @@ impl CertificateVerifier<'_> {
         let mut pending = VecDeque::from([vec![index]]);
         while let Some(path) = pending.pop_front() {
             let current = &self.certs[*path.last()?];
-            if self.roots.iter().any(|root| {
-                current.subject().as_raw() == root.subject().as_raw()
-                    && current.public_key().raw == root.public_key().raw
-            }) {
+            if self
+                .roots
+                .iter()
+                .any(|root| current.as_raw() == root.as_raw())
+            {
                 return Some(self.trusted(&path, None));
             }
             if let Some(root) = self.roots.iter().find(|root| signed_by(current, root)) {
@@ -180,7 +181,9 @@ impl CertificateVerifier<'_> {
         if let Some(root) = root {
             chain.push(root.subject().to_string());
         }
-        let (status, reason) = if path.iter().all(|&i| self.certs[i].validity().is_valid()) {
+        let (status, reason) = if path.iter().all(|&i| self.certs[i].validity().is_valid())
+            && root.is_none_or(|cert| cert.validity().is_valid())
+        {
             (
                 Status::Trusted,
                 "certificate chain verifies to a system trust anchor",
@@ -234,16 +237,48 @@ mod tests {
     }
 
     #[test]
-    fn anchor_requires_both_subject_and_public_key() -> Result<(), Box<dyn std::error::Error>> {
-        let (rest, leaf) = X509Certificate::from_der(CHAIN)?;
-        let (_, issuer) = X509Certificate::from_der(rest)?;
-        let mut same_name = leaf.clone();
-        same_name.tbs_certificate.subject_pki = issuer.public_key().clone();
-        let mut same_key = leaf.clone();
-        same_key.tbs_certificate.subject = issuer.subject().clone();
+    fn modified_anchor_is_not_trusted() -> Result<(), Box<dyn std::error::Error>> {
+        let (_, leaf) = X509Certificate::from_der(CHAIN)?;
+        let mut modified_der = leaf.as_raw().to_vec();
+        let last = modified_der.len() - 1;
+        modified_der[last] ^= 1;
+        let (_, modified_anchor) = X509Certificate::from_der(&modified_der)?;
         let verifier = CertificateVerifier {
             certs: &[leaf],
-            roots: &[same_name, same_key],
+            roots: &[modified_anchor],
+            path: "test",
+        };
+        assert_eq!(verifier.verify(0).status, Status::ValidUntrusted);
+        Ok(())
+    }
+
+    #[test]
+    fn trust_anchor_requires_exact_der() -> Result<(), Box<dyn std::error::Error>> {
+        let (rest, _) = X509Certificate::from_der(CHAIN)?;
+        let (rest, _) = X509Certificate::from_der(rest)?;
+        let (_, root) = X509Certificate::from_der(rest)?;
+        let roots = [root];
+        let verifier = CertificateVerifier {
+            certs: &roots,
+            roots: &roots,
+            path: "test",
+        };
+        assert_eq!(verifier.verify(0).status, Status::Trusted);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_modified_der_with_same_identity() -> Result<(), Box<dyn std::error::Error>> {
+        let (rest, _) = X509Certificate::from_der(CHAIN)?;
+        let (rest, _) = X509Certificate::from_der(rest)?;
+        let (_, root) = X509Certificate::from_der(rest)?;
+        let mut modified = root.as_raw().to_vec();
+        let last = modified.len() - 1;
+        modified[last] ^= 1;
+        let (_, modified_root) = X509Certificate::from_der(&modified)?;
+        let verifier = CertificateVerifier {
+            certs: &[modified_root],
+            roots: &[root],
             path: "test",
         };
         assert_eq!(verifier.verify(0).status, Status::ValidUntrusted);

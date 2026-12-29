@@ -4,8 +4,7 @@ use cab::Cabinet;
 use zip::ZipArchive;
 
 use super::{
-    MAX_ARCHIVE_ENTRIES, RawEntry, UnpackBudget, find_all_subslice_offsets, pe_overlay_offset,
-    read_bounded,
+    MAX_ARCHIVE_ENTRIES, RawEntry, UnpackBudget, pe_overlay_offset, read_bounded, sfx_slices,
 };
 use crate::error::{FwBridgeError, Result};
 use crate::model::ContainerKind;
@@ -14,66 +13,38 @@ pub(crate) fn try_extract(
     data: &[u8],
     budget: &mut UnpackBudget,
 ) -> Result<Option<(ContainerKind, Vec<RawEntry>)>> {
-    if data.starts_with(b"PK\x03\x04") {
-        return extract_zip(data, budget).map(|files| Some((ContainerKind::Zip, files)));
+    const ZIP: &[u8] = b"PK\x03\x04";
+    const CAB: &[u8] = b"MSCF";
+    if data.starts_with(ZIP) {
+        let archive = ZipArchive::new(Cursor::new(data))
+            .map_err(|e| FwBridgeError::Parse(format!("failed to read zip archive: {e}")))?;
+        return Ok(Some((ContainerKind::Zip, extract_zip(archive, budget)?)));
     }
-    if data.starts_with(b"MSCF") {
-        return extract_cab(data, budget).map(|files| Some((ContainerKind::Cab, files)));
+    if data.starts_with(CAB) {
+        let cabinet = Cabinet::new(Cursor::new(data))
+            .map_err(|e| FwBridgeError::Parse(format!("failed to read cab archive: {e}")))?;
+        return Ok(Some((ContainerKind::Cab, extract_cab(cabinet, budget)?)));
     }
-
     if data.starts_with(b"MZ") {
-        let overlay = pe_overlay_offset(data).unwrap_or(0).min(data.len());
-        if let Some(found) =
-            try_sfx_offsets(data, overlay, b"PK\x03\x04", ContainerKind::ZipSfx, budget)?
+        let overlay = pe_overlay_offset(data).unwrap_or(0);
+        if let Some(archive) =
+            sfx_slices(data, overlay, ZIP).find_map(|s| ZipArchive::new(Cursor::new(s)).ok())
         {
-            return Ok(Some(found));
+            return Ok(Some((ContainerKind::ZipSfx, extract_zip(archive, budget)?)));
         }
-        if let Some(found) = try_sfx_offsets(data, overlay, b"MSCF", ContainerKind::CabSfx, budget)?
+        if let Some(cabinet) =
+            sfx_slices(data, overlay, CAB).find_map(|s| Cabinet::new(Cursor::new(s)).ok())
         {
-            return Ok(Some(found));
+            return Ok(Some((ContainerKind::CabSfx, extract_cab(cabinet, budget)?)));
         }
     }
-
     Ok(None)
 }
 
-fn try_sfx_offsets(
-    data: &[u8],
-    overlay: usize,
-    magic: &[u8],
-    kind: ContainerKind,
+fn extract_zip(
+    mut archive: ZipArchive<Cursor<&[u8]>>,
     budget: &mut UnpackBudget,
-) -> Result<Option<(ContainerKind, Vec<RawEntry>)>> {
-    let mut offsets: Vec<usize> = find_all_subslice_offsets(&data[overlay..], magic)
-        .into_iter()
-        .map(|rel| overlay + rel)
-        .collect();
-    if offsets.is_empty() && overlay > 0 {
-        offsets = find_all_subslice_offsets(data, magic);
-    }
-
-    for off in offsets {
-        let slice = &data[off..];
-        let valid = match kind {
-            ContainerKind::ZipSfx => ZipArchive::new(Cursor::new(slice)).is_ok(),
-            ContainerKind::CabSfx => Cabinet::new(Cursor::new(slice)).is_ok(),
-            _ => false,
-        };
-        if valid {
-            let files = match kind {
-                ContainerKind::ZipSfx => extract_zip(slice, budget)?,
-                ContainerKind::CabSfx => extract_cab(slice, budget)?,
-                _ => Vec::new(),
-            };
-            return Ok(Some((kind, files)));
-        }
-    }
-    Ok(None)
-}
-
-fn extract_zip(data: &[u8], budget: &mut UnpackBudget) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut archive = ZipArchive::new(Cursor::new(data))
-        .map_err(|e| FwBridgeError::Parse(format!("failed to read zip archive: {e}")))?;
+) -> Result<Vec<RawEntry>> {
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(FwBridgeError::LimitExceeded(format!(
             "zip archive entry count ({}) exceeded {MAX_ARCHIVE_ENTRIES}",
@@ -98,9 +69,10 @@ fn extract_zip(data: &[u8], budget: &mut UnpackBudget) -> Result<Vec<(String, Ve
     Ok(out)
 }
 
-fn extract_cab(data: &[u8], budget: &mut UnpackBudget) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut cabinet = Cabinet::new(Cursor::new(data))
-        .map_err(|e| FwBridgeError::Parse(format!("failed to read cab archive: {e}")))?;
+fn extract_cab(
+    mut cabinet: Cabinet<Cursor<&[u8]>>,
+    budget: &mut UnpackBudget,
+) -> Result<Vec<RawEntry>> {
     let names: Vec<String> = cabinet
         .folder_entries()
         .flat_map(|folder| folder.file_entries())

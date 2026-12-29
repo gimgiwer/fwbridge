@@ -42,7 +42,7 @@ pub fn parse_capsule(data: &[u8]) -> Option<CapsuleInfo> {
     if header_size < 28 || header_size > capsule_image_size {
         return None;
     }
-    if (capsule_image_size as usize) > data.len() {
+    if (capsule_image_size as usize) != data.len() {
         return None;
     }
 
@@ -50,9 +50,7 @@ pub fn parse_capsule(data: &[u8]) -> Option<CapsuleInfo> {
     if capsule_guid == FMP_CAPSULE_GUID {
         let body_start = header_size as usize;
         let body_end = capsule_image_size as usize;
-        if let Some(images) = parse_fmp_header(&data[body_start..body_end]) {
-            fmp_images = images;
-        }
+        fmp_images = parse_fmp_header(&data[body_start..body_end]).unwrap_or_default();
     }
 
     Some(CapsuleInfo {
@@ -81,56 +79,44 @@ fn parse_fmp_header(body: &[u8]) -> Option<Vec<FmpImageInfo>> {
         return None;
     }
 
-    let mut images = Vec::new();
-    for idx in driver_count..total_offsets {
-        let off_pos = 8 + idx * 8;
-        let item_off = u64::from_le_bytes([
-            body[off_pos],
-            body[off_pos + 1],
-            body[off_pos + 2],
-            body[off_pos + 3],
-            body[off_pos + 4],
-            body[off_pos + 5],
-            body[off_pos + 6],
-            body[off_pos + 7],
-        ]);
-        let Ok(item_off) = usize::try_from(item_off) else {
-            continue;
-        };
-        if item_off.checked_add(32).is_none_or(|e| e > body.len()) {
-            continue;
-        }
-        let img = &body[item_off..];
-        // UEFI 2.10 §23.2: v1=32B, v2=40B (+HardwareInstance), v3=48B (+ImageCapsuleSupport).
-        let img_ver = u32::from_le_bytes([img[0], img[1], img[2], img[3]]);
-        let hdr_len = match img_ver {
-            1 => 32usize,
-            2 => 40usize,
-            3 => 48usize,
-            _ => continue,
-        };
-        if item_off.checked_add(hdr_len).is_none_or(|e| e > body.len()) {
-            continue;
-        }
-        let guid_bytes: [u8; 16] = img[4..20].try_into().ok()?;
-        let update_image_type_id = Uuid::from_bytes_le(guid_bytes);
-        let update_image_index = img[20];
-        let update_image_size = u32::from_le_bytes([img[24], img[25], img[26], img[27]]);
-        let image_end = item_off
-            .checked_add(hdr_len)
-            .and_then(|start| start.checked_add(update_image_size as usize));
-        if image_end.is_none_or(|end| end > body.len()) {
+    let mut offsets = Vec::with_capacity(total_offsets + 1);
+    for &entry in body[8..table_end].as_chunks::<8>().0 {
+        let offset = usize::try_from(u64::from_le_bytes(entry)).ok()?;
+        if offset < table_end
+            || offset >= body.len()
+            || offsets.last().is_some_and(|&prev| prev >= offset)
+        {
             return None;
         }
-        let hardware_instance = if img_ver >= 2 {
-            u64::from_le_bytes([
-                img[32], img[33], img[34], img[35], img[36], img[37], img[38], img[39],
-            ])
+        offsets.push(offset);
+    }
+    offsets.push(body.len());
+
+    let mut images = Vec::with_capacity(payload_count);
+    for span in offsets[driver_count..].windows(2) {
+        let item = body.get(span[0]..span[1])?;
+        // UEFI 2.10 §23.2 adds HardwareInstance in v2 and ImageCapsuleSupport in v3.
+        let hdr_len = match u32::from_le_bytes(*item.first_chunk()?) {
+            1 => 32,
+            2 => 40,
+            3 => 48,
+            _ => return None,
+        };
+        let (header, data) = item.split_at_checked(hdr_len)?;
+        let update_image_type_id = Uuid::from_bytes_le(header[4..20].try_into().ok()?);
+        let update_image_index = header[20];
+        let update_image_size = u32::from_le_bytes(header[24..28].try_into().ok()?);
+        let vendor_size = u32::from_le_bytes(header[28..32].try_into().ok()?);
+        let (image, rest) = data.split_at_checked(update_image_size as usize)?;
+        if image.is_empty() || rest.len() < vendor_size as usize {
+            return None;
+        }
+        let hardware_instance = if let Some(bytes) = header.get(32..40) {
+            u64::from_le_bytes(bytes.try_into().ok()?)
         } else {
             0
         };
-        let (fw_version, lowest_supported_version) =
-            parse_fmp_payload_header(img, hdr_len, update_image_size);
+        let (fw_version, lowest_supported_version) = parse_fmp_payload_header(image);
         images.push(FmpImageInfo {
             update_image_type_id,
             update_image_index,
@@ -144,49 +130,22 @@ fn parse_fmp_header(body: &[u8]) -> Option<Vec<FmpImageInfo>> {
     Some(images)
 }
 
-fn parse_fmp_payload_header(
-    img_slice: &[u8],
-    hdr_len: usize,
-    update_image_size: u32,
-) -> (Option<u32>, Option<u32>) {
-    // Search inside the image payload window for EDK2 FMP_PAYLOAD_HEADER ("MSS1").
-    let start = hdr_len.min(img_slice.len());
-    let end = start
-        .saturating_add(update_image_size as usize)
-        .min(img_slice.len());
-    let search_end = end.min(start.saturating_add(16 * 1024));
-    let Some(rel) = find_subslice(&img_slice[start..search_end], b"MSS1") else {
+fn parse_fmp_payload_header(image: &[u8]) -> (Option<u32>, Option<u32>) {
+    const SEARCH_LIMIT: usize = 16 * 1024;
+    let Some(offset) = find_subslice(&image[..image.len().min(SEARCH_LIMIT)], b"MSS1") else {
         return (None, None);
     };
-    let off = start + rel;
-    if off.checked_add(16).is_none_or(|e| e > img_slice.len()) {
+    let remaining = &image[offset..];
+    let &[_, size, version, minimum, ..] = remaining.as_chunks::<4>().0 else {
+        return (None, None);
+    };
+    if !(16..=remaining.len()).contains(&(u32::from_le_bytes(size) as usize)) {
         return (None, None);
     }
-    let header_size = u32::from_le_bytes([
-        img_slice[off + 4],
-        img_slice[off + 5],
-        img_slice[off + 6],
-        img_slice[off + 7],
-    ]);
-    if header_size < 16 {
-        return (None, None);
-    }
-    if header_size as usize > end.saturating_sub(start) {
-        return (None, None);
-    }
-    let fw_version = u32::from_le_bytes([
-        img_slice[off + 8],
-        img_slice[off + 9],
-        img_slice[off + 10],
-        img_slice[off + 11],
-    ]);
-    let lowest = u32::from_le_bytes([
-        img_slice[off + 12],
-        img_slice[off + 13],
-        img_slice[off + 14],
-        img_slice[off + 15],
-    ]);
-    (Some(fw_version), Some(lowest))
+    (
+        Some(u32::from_le_bytes(version)),
+        Some(u32::from_le_bytes(minimum)),
+    )
 }
 
 /// Scans for an AMI Aptio V `$FID` (`FW_VERSION`) firmware identifier block.

@@ -18,8 +18,14 @@ pub(crate) fn try_extract(data: &[u8], budget: &mut UnpackBudget) -> Result<Opti
 
     // Check anchored zlib-compressed PFS streams first (avoids scanning every 0x78 byte).
     let mut attempts = 0usize;
+    let mut files = Vec::new();
     for anchor_off in find_all_subslice_offsets(data, DELL_ZLIB_ANCHOR) {
         if attempts >= MAX_PFS_ZLIB_ATTEMPTS {
+            if !files.is_empty() {
+                return Err(FwBridgeError::LimitExceeded(
+                    "too many Dell PFS sections".to_owned(),
+                ));
+            }
             break;
         }
         let search_start = anchor_off.saturating_add(DELL_ZLIB_ANCHOR.len());
@@ -42,47 +48,54 @@ pub(crate) fn try_extract(data: &[u8], budget: &mut UnpackBudget) -> Result<Opti
         let remaining = budget.remaining();
         let mut decoder = ZlibDecoder::new(&data[z_off..]);
         let mut probe = [0u8; 16];
-        if decoder.read_exact(&mut probe).is_err() || !probe.starts_with(PFS_MAGIC) {
+        if decoder.read_exact(&mut probe[..PFS_MAGIC.len()]).is_err()
+            || !probe.starts_with(PFS_MAGIC)
+        {
             continue;
         }
+        decoder
+            .read_exact(&mut probe[PFS_MAGIC.len()..])
+            .map_err(|err| FwBridgeError::Parse(format!("truncated Dell PFS header: {err}")))?;
         let mut full = probe.to_vec();
         let take_cap = (remaining.saturating_sub(full.len()) as u64).saturating_add(1);
-        if decoder.take(take_cap).read_to_end(&mut full).is_err() {
-            continue;
-        }
+        decoder.take(take_cap).read_to_end(&mut full)?;
         if full.len() > remaining {
             return Err(FwBridgeError::LimitExceeded(format!(
                 "Dell PFS stream exceeded remaining unpack budget ({remaining} bytes)"
             )));
         }
-        let entries = parse_pfs_entries(&full, budget)?;
-        if !entries.is_empty() {
-            return Ok(Some(entries));
-        }
+        let entries = parse_pfs_entries(&full, budget, files.len())?;
+        files.extend(entries);
     }
 
-    Ok(None)
+    Ok((!files.is_empty()).then_some(files))
 }
 
-fn parse_pfs_entries(pfs: &[u8], budget: &mut UnpackBudget) -> Result<Vec<RawEntry>> {
+fn parse_pfs_entries(
+    pfs: &[u8],
+    budget: &mut UnpackBudget,
+    start_index: usize,
+) -> Result<Vec<RawEntry>> {
     // PFS.HDR. layout: 8-byte magic, 4-byte version, 4-byte payload size.
-    if pfs.len() < 16 || !pfs.starts_with(PFS_MAGIC) {
-        return Ok(Vec::new());
-    }
     let payload_size = u32::from_le_bytes([pfs[12], pfs[13], pfs[14], pfs[15]]) as usize;
-    let end = 16usize.saturating_add(payload_size).min(pfs.len());
+    let invalid = || FwBridgeError::Parse("invalid Dell PFS entry or payload size".to_owned());
+    let end = 16usize
+        .checked_add(payload_size)
+        .filter(|&end| end <= pfs.len())
+        .ok_or_else(invalid)?;
     let mut cursor = 16usize;
     let mut out = Vec::new();
-    let mut idx = 0usize;
+    let mut idx = start_index;
 
     // DellPfsEntryBase (R1=72B, R2=88B):
     // +0x00 GUID(16B), +0x10 HeaderVersion(u32), +0x14 VersionType(u32),
     // +0x18 Version(4*u16), +0x20 Reserved(u64),
     // +0x28 DataSize(u32), +0x2C DataSigSize(u32),
     // +0x30 DataMetSize(u32), +0x34 DataMetSigSize(u32), +0x38 Unknown(16B or 32B).
-    while let Some(min_end) = cursor.checked_add(56)
-        && min_end <= end
-    {
+    while cursor < end {
+        if end - cursor < 56 {
+            return Err(invalid());
+        }
         let hdr_ver = u32::from_le_bytes([
             pfs[cursor + 16],
             pfs[cursor + 17],
@@ -92,14 +105,12 @@ fn parse_pfs_entries(pfs: &[u8], budget: &mut UnpackBudget) -> Result<Vec<RawEnt
         let hdr_len = match hdr_ver {
             1 => 72usize,
             2 => 88usize,
-            _ => break,
+            _ => return Err(invalid()),
         };
-        let Some(data_start) = cursor.checked_add(hdr_len) else {
-            break;
-        };
-        if data_start > end {
-            break;
-        }
+        let data_start = cursor
+            .checked_add(hdr_len)
+            .filter(|&pos| pos <= end)
+            .ok_or_else(invalid)?;
 
         let data_sz = u32::from_le_bytes([
             pfs[cursor + 40],
@@ -126,19 +137,13 @@ fn parse_pfs_entries(pfs: &[u8], budget: &mut UnpackBudget) -> Result<Vec<RawEnt
             pfs[cursor + 55],
         ]) as usize;
 
-        let Some(data_end) = data_start.checked_add(data_sz) else {
-            break;
-        };
-        let Some(next) = data_end
+        let data_end = data_start.checked_add(data_sz).ok_or_else(invalid)?;
+        let next = data_end
             .checked_add(rsa_sz)
             .and_then(|v| v.checked_add(pmim_sz))
             .and_then(|v| v.checked_add(pmim_rsa_sz))
-        else {
-            break;
-        };
-        if data_end > end || next > end {
-            break;
-        }
+            .filter(|&pos| pos <= end)
+            .ok_or_else(invalid)?;
         if data_sz > 0 {
             reserve_budget(budget, data_sz)?;
             out.push((
@@ -146,9 +151,6 @@ fn parse_pfs_entries(pfs: &[u8], budget: &mut UnpackBudget) -> Result<Vec<RawEnt
                 pfs[data_start..data_end].to_vec(),
             ));
             idx += 1;
-        }
-        if next <= cursor {
-            break;
         }
         cursor = next;
     }

@@ -30,7 +30,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         no_host: bool,
     },
-    /// Convert an OEM BIOS package into a validated fwupd .cab archive (and optional .cap).
+    /// Package a firmware image as a fwupd .cab and optionally write a .cap.
     Convert(ConvertArgs),
     /// Extract unpacked payloads, platform.ini, .inf, and .efi tools to a directory.
     Extract {
@@ -65,29 +65,42 @@ pub(crate) enum CompressArg {
 
 #[derive(Debug, Args)]
 pub(crate) struct ConvertArgs {
+    /// OEM package, capsule or raw firmware image.
     pub(crate) input: PathBuf,
+    /// Destination CAB file.
     #[arg(short, long)]
     pub(crate) output: PathBuf,
+    /// Select a payload by its unique path or suffix.
     #[arg(long)]
     pub(crate) candidate: Option<String>,
+    /// Set the target ESRT GUID before checking compatibility.
     #[arg(long)]
     pub(crate) guid: Option<Uuid>,
+    /// Override the CAB release version, leaving the image unchanged.
     #[arg(long = "fw-version")]
     pub(crate) fw_version: Option<String>,
+    /// Format used for the CAB release version.
     #[arg(long, value_parser = ["number", "quad", "triplet", "pair", "hex"])]
     pub(crate) version_format: Option<String>,
+    /// Override the vendor name in CAB metadata.
     #[arg(long)]
     pub(crate) vendor: Option<String>,
+    /// Set the capsule header for both outputs. By default CAB keeps the input intact.
     #[arg(long, value_enum)]
     pub(crate) capsule_header: Option<HeaderArg>,
+    /// Set UEFI capsule flags in decimal or hexadecimal.
     #[arg(long)]
     pub(crate) capsule_flags: Option<String>,
+    /// Compression for the CAB payload.
     #[arg(long, value_enum, default_value_t = CompressArg::None)]
     pub(crate) compress: CompressArg,
+    /// Also write a standalone capsule to this path.
     #[arg(long)]
     pub(crate) emit_capsule: Option<PathBuf>,
+    /// Skip host detection and compatibility checks for offline packaging.
     #[arg(long)]
     pub(crate) no_host: bool,
+    /// Override host compatibility errors except the anti-rollback minimum.
     #[arg(long)]
     pub(crate) force: bool,
 }

@@ -1,22 +1,27 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path};
 
-use fwbridge_core::firmware::analyze_package;
+use fwbridge_core::firmware::{analyze_package, capsule::FMP_CAPSULE_GUID};
 use fwbridge_core::host::probe_host;
 use fwbridge_core::model::{CompatibilityReport, FirmwareArtifact, HostProbe, PackageReport};
 use fwbridge_core::package::{
     CapsuleHeaderMode, PackageOptions, prepare_firmware_bin, write_bytes_atomic, write_fwupd_cab,
 };
-use fwbridge_core::unpack::{MAX_TOTAL_BYTES, sanitize_entry_path};
+use fwbridge_core::unpack::{MAX_TOTAL_BYTES, unpack_recursive};
 use fwbridge_core::verify::evaluate_compatibility;
 use miette::{Context, IntoDiagnostic, bail};
+use rustix::fs::{Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with};
+use rustix::io::Errno;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::cli::{CompressArg, ConvertArgs};
 use crate::output::{
-    print_compatibility, print_convert_summary, print_host_probe, print_package_report,
+    print_compatibility, print_convert_summary, print_digest_warnings, print_host_probe,
+    print_package_report,
 };
 
 fn read_input_bounded(path: &Path) -> miette::Result<Vec<u8>> {
@@ -44,7 +49,7 @@ pub(crate) fn select_candidate<'a>(
     host: Option<&HostProbe>,
 ) -> miette::Result<&'a FirmwareArtifact> {
     if let Some(name) = requested {
-        return unique_candidate(
+        return unique_match(
             candidates
                 .iter()
                 .filter(|candidate| candidate.path.ends_with(name)),
@@ -65,18 +70,18 @@ pub(crate) fn select_candidate<'a>(
             return Ok(candidate);
         }
     }
-    unique_candidate(
+    unique_match(
         candidates.iter(),
         "no firmware payload candidates found",
         "multiple firmware candidates found; pass --candidate",
     )
 }
 
-fn unique_candidate<'a>(
-    mut matches: impl Iterator<Item = &'a FirmwareArtifact>,
+fn unique_match<T>(
+    mut matches: impl Iterator<Item = T>,
     missing: &str,
     ambiguous: &str,
-) -> miette::Result<&'a FirmwareArtifact> {
+) -> miette::Result<T> {
     let Some(candidate) = matches.next() else {
         bail!("{missing}");
     };
@@ -139,18 +144,30 @@ pub(crate) fn cmd_inspect(input: &Path, json: bool, no_host: bool) -> miette::Re
 }
 
 pub(crate) fn cmd_convert(args: &ConvertArgs) -> miette::Result<()> {
+    check_conversion_paths(args)?;
     let raw = read_input_bounded(&args.input)?;
     let input_str = args.input.display().to_string();
     let (report, files) = analyze_package(&input_str, &raw).into_diagnostic()?;
 
     let host = (!args.no_host).then(probe_host);
     let artifact = select_candidate(&report.candidates, args.candidate.as_deref(), host.as_ref())?;
-    let Some(file_entry) = files.iter().find(|f| f.path == artifact.path) else {
-        bail!(
-            "internal error: candidate {} missing from unpacked files",
-            artifact.path
-        );
-    };
+    let file_entry = unique_match(
+        files.iter().filter(|file| file.path == artifact.path),
+        "internal error: selected payload missing from unpacked files",
+        "duplicate payload path in archive",
+    )?;
+
+    if let Some(cap) = &artifact.capsule
+        && cap.capsule_guid == FMP_CAPSULE_GUID
+    {
+        if cap.fmp_images.is_empty() {
+            bail!("invalid FMP capsule or missing payload image");
+        }
+        if cap.fmp_images.len() > 1 {
+            bail!("multiple FMP images cannot be checked together. Supply a single-image capsule");
+        }
+    }
+    print_digest_warnings(&report, artifact);
 
     // Host lookup and anti-rollback must use the overridden GUID.
     let mut effective_artifact = artifact.clone();
@@ -160,16 +177,21 @@ pub(crate) fn cmd_convert(args: &ConvertArgs) -> miette::Result<()> {
         .as_ref()
         .map(|h| evaluate_compatibility(&report, &effective_artifact, h));
 
-    if let Some(c) = &compat
-        && conversion_is_blocked(c, args.force)
-    {
+    if let Some(c) = &compat {
+        if conversion_is_blocked(c, args.force) {
+            for err in &c.blocking_errors {
+                eprintln!("error: {err}");
+            }
+            if c.force_override_allowed() {
+                bail!("compatibility check failed (pass --force to override)");
+            }
+            bail!("compatibility check failed. Anti-rollback errors cannot be overridden");
+        }
         for err in &c.blocking_errors {
-            eprintln!("error: {err}");
+            eprintln!("warning: --force overrides host check: {err}");
         }
-        if c.force_override_allowed() {
-            bail!("compatibility check failed (pass --force to override)");
-        }
-        bail!("compatibility check failed; anti-rollback errors cannot be overridden");
+    } else {
+        eprintln!("warning: --no-host skips device matching and anti-rollback checks");
     }
 
     let esrt_guid = effective_artifact
@@ -198,6 +220,54 @@ pub(crate) fn cmd_convert(args: &ConvertArgs) -> miette::Result<()> {
         &opts,
         compat.as_ref(),
     );
+    Ok(())
+}
+
+fn check_conversion_paths(args: &ConvertArgs) -> miette::Result<()> {
+    let paths = [
+        Some(&args.input),
+        Some(&args.output),
+        args.emit_capsule.as_ref(),
+    ];
+    let mut resolved: Vec<(std::path::PathBuf, _)> = Vec::new();
+    for path in paths.into_iter().flatten() {
+        let mut absolute = std::env::current_dir().into_diagnostic()?;
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    absolute.pop();
+                }
+                Component::CurDir => {}
+                _ => {
+                    absolute.push(component.as_os_str());
+                    match fs::canonicalize(&absolute) {
+                        Ok(canonical) => absolute = canonical,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err).into_diagnostic(),
+                    }
+                }
+            }
+        }
+        let identity = match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Some((meta.dev(), meta.ino())),
+            Ok(_) => {
+                bail!("expected a regular file: {}", path.display());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err).into_diagnostic(),
+        };
+        if resolved.iter().any(|(other, other_identity)| {
+            absolute.starts_with(other)
+                || other.starts_with(&absolute)
+                || (identity.is_some() && identity == *other_identity)
+        }) {
+            bail!(
+                "input, CAB and capsule paths must be distinct: {}",
+                path.display()
+            );
+        }
+        resolved.push((absolute, identity));
+    }
     Ok(())
 }
 
@@ -300,115 +370,99 @@ fn emit_standalone_capsule(
 }
 
 pub(crate) fn cmd_extract(input: &Path, output_dir: &Path) -> miette::Result<()> {
-    let raw = read_input_bounded(input)?;
-    let input_str = input.display().to_string();
-    let (_report, files) = analyze_package(&input_str, &raw).into_diagnostic()?;
-
-    if output_dir.exists() {
-        bail!(
-            "output directory already exists (refusing to merge or overwrite): {}",
-            output_dir.display()
-        );
+    if fs::symlink_metadata(output_dir).is_ok() {
+        bail!("output directory already exists: {}", output_dir.display());
     }
+    let raw = read_input_bounded(input)?;
+    let name = input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("input.bin");
+    let (_, files) = unpack_recursive(name, &raw).into_diagnostic()?;
     let parent = output_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or(Path::new("."));
+    let destination = output_dir
+        .file_name()
+        .ok_or_else(|| miette::miette!("missing output directory name"))?;
     fs::create_dir_all(parent).into_diagnostic()?;
-    let staging = create_staging_dir(parent)?;
-    let canon_root = fs::canonicalize(&staging).into_diagnostic()?;
-
-    let result = (|| -> miette::Result<()> {
-        for f in &files {
-            let safe = sanitize_entry_path(&f.path).into_diagnostic()?;
-            let dest = ensure_no_symlink_escape(&canon_root, &safe)?;
-            let mut out_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest)
-                .into_diagnostic()
-                .with_context(|| {
-                    format!(
-                        "failed to create {} (refusing to overwrite)",
-                        dest.display()
-                    )
-                })?;
-            std::io::Write::write_all(&mut out_file, &f.data).into_diagnostic()?;
-            println!(
-                "Extracted: {} ({} bytes)",
-                output_dir.join(&safe).display(),
-                f.data.len()
-            );
-        }
-        Ok(())
-    })();
-    if let Err(err) = result {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(err);
+    let parent_dir = File::open(parent).into_diagnostic()?;
+    let mode = parent_dir
+        .metadata()
+        .into_diagnostic()?
+        .permissions()
+        .mode();
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        bail!(
+            "refusing extraction in a shared writable parent without the sticky bit: {}",
+            parent.display()
+        );
     }
-    fs::rename(&staging, output_dir)
-        .inspect_err(|_| {
-            let _ = fs::remove_dir_all(&staging);
-        })
+
+    // Keep creation and cleanup relative to the same open Linux directory.
+    let staging = tempfile::Builder::new()
+        .prefix(".fwbridge-extract-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(format!("/proc/self/fd/{}", parent_dir.as_raw_fd()))
         .into_diagnostic()?;
+    let staging_name = staging
+        .path()
+        .file_name()
+        .ok_or_else(|| miette::miette!("missing staging directory name"))?;
+    let root =
+        File::from(openat(&parent_dir, staging_name, DIR_FLAGS, Mode::empty()).into_diagnostic()?);
+    for file in &files {
+        write_entry(&root, &file.path, &file.data)
+            .into_diagnostic()
+            .with_context(|| format!("failed to extract {}", file.path))?;
+    }
+    renameat_with(
+        &parent_dir,
+        staging_name,
+        &parent_dir,
+        destination,
+        RenameFlags::NOREPLACE,
+    )
+    .into_diagnostic()
+    .with_context(|| format!("failed to publish {}", output_dir.display()))?;
+    let _ = staging.keep();
+    for file in &files {
+        println!(
+            "Extracted: {} ({} bytes)",
+            output_dir.join(&file.path).display(),
+            file.data.len()
+        );
+    }
     Ok(())
 }
 
-fn create_staging_dir(parent: &Path) -> miette::Result<PathBuf> {
-    let pid = std::process::id();
-    for attempt in 0..100u32 {
-        let candidate = parent.join(format!(".fwbridge-extract-{pid}-{attempt}"));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(miette::miette!("{err}")),
-        }
-    }
-    bail!("could not create a unique extraction staging directory");
-}
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
-fn ensure_no_symlink_escape(canon_root: &Path, safe_rel: &str) -> miette::Result<PathBuf> {
-    let mut cur = canon_root.to_path_buf();
-    let parts: Vec<&str> = Path::new(safe_rel)
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        bail!("empty sanitized path: {safe_rel}");
-    }
-    for dir_seg in &parts[..parts.len() - 1] {
-        cur.push(dir_seg);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to traverse symlink inside output dir: {}",
-                    cur.display()
-                );
-            }
-            if !meta.is_dir() {
-                bail!("path component is not a directory: {}", cur.display());
-            }
-        } else {
-            fs::create_dir(&cur).into_diagnostic()?;
+fn write_entry(root: &File, path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut dir = root.try_clone()?;
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if matches!(part, "" | "." | "..") {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
+        if parts.peek().is_none() {
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let file = openat(&dir, part, flags, Mode::from_raw_mode(0o600))?;
+            return File::from(file).write_all(data);
+        }
+        match mkdirat(&dir, part, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(err) => return Err(err.into()),
+        }
+        dir = File::from(openat(&dir, part, DIR_FLAGS, Mode::empty())?);
     }
-    let canon_parent = fs::canonicalize(&cur).into_diagnostic()?;
-    if !canon_parent.starts_with(canon_root) {
-        bail!(
-            "destination escaped output directory: {}",
-            canon_parent.display()
-        );
-    }
-    cur.push(parts[parts.len() - 1]);
-    if let Ok(meta) = fs::symlink_metadata(&cur)
-        && meta.file_type().is_symlink()
-    {
-        bail!("refusing to overwrite symlink: {}", cur.display());
-    }
-    Ok(cur)
+    Err(std::io::ErrorKind::InvalidInput.into())
 }
 
 fn parse_u32_arg(raw: &str) -> miette::Result<u32> {
@@ -416,5 +470,22 @@ fn parse_u32_arg(raw: &str) -> miette::Result<u32> {
         u32::from_str_radix(hex, 16).into_diagnostic()
     } else {
         raw.parse::<u32>().into_diagnostic()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn extraction_never_follows_a_link_inside_staging() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        symlink(outside.path(), root.path().join("sub"))?;
+        let dir = File::open(root.path())?;
+        assert!(write_entry(&dir, "sub/file", b"test").is_err());
+        assert!(!outside.path().join("file").exists());
+        Ok(())
     }
 }

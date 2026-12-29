@@ -21,7 +21,7 @@ use fwbridge_core::package::{
     CapsuleHeaderMode, PackageOptions, build_metainfo_xml, format_esrt_version,
     prepare_firmware_bin, write_bytes_atomic, write_fwupd_cab,
 };
-use fwbridge_core::unpack::{sanitize_entry_path, unpack_recursive};
+use fwbridge_core::unpack::{pe_overlay_offset, sanitize_entry_path, unpack_recursive};
 use fwbridge_core::verify::evaluate_compatibility;
 use uuid::Uuid;
 
@@ -35,6 +35,7 @@ fn sample_artifact(guid: Option<Uuid>, ver: Option<u32>) -> FirmwareArtifact {
         kind: FirmwareKind::InsydeH2o,
         size: 16,
         sha256: "00".repeat(32),
+        authenticode_digest: None,
         esrt_guid: guid,
         esrt_version: ver,
         version_label: Some("RGCN37WW".to_owned()),
@@ -82,6 +83,7 @@ fn sample_report(artifact: &FirmwareArtifact, ini: Option<PlatformIniInfo>) -> P
         input_size: 16_000_000,
         containers: Vec::new(),
         outer_pe_certs: Vec::new(),
+        outer_pe_authenticode_digest: None,
         unpacked_files: Vec::new(),
         efi_tools: Vec::new(),
         platform_ini: ini,
@@ -451,6 +453,79 @@ fn parses_dell_pfs_v1_and_v2_anchored_entries() {
 }
 
 #[test]
+fn parses_all_dell_pfs_sections() -> Result<(), Box<dyn std::error::Error>> {
+    let mut exe = vec![0u8; 128];
+    exe[..2].copy_from_slice(b"MZ");
+
+    for (revision, header_size, payload) in [(1u32, 72usize, b"FIRST"), (2, 88, b"IMAGE")] {
+        let mut pfs = b"PFS.HDR.".to_vec();
+        pfs.extend_from_slice(&1u32.to_le_bytes());
+        pfs.extend_from_slice(&u32::try_from(header_size + payload.len())?.to_le_bytes());
+        let mut entry = vec![0u8; header_size];
+        entry[16..20].copy_from_slice(&revision.to_le_bytes());
+        entry[40..44].copy_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
+        pfs.extend(entry);
+        pfs.extend_from_slice(payload);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&pfs)?;
+        let compressed = encoder.finish()?;
+        exe.extend_from_slice(b"\xEE\xAA\x76\x1B\xEC\xBB\x20\xF1\xE6\x51");
+        exe.extend_from_slice(&u32::try_from(compressed.len())?.to_le_bytes());
+        exe.extend(compressed);
+    }
+    // An anchored stream without the PFS magic must be ignored.
+    let mut unrelated = ZlibEncoder::new(Vec::new(), Compression::default());
+    unrelated.write_all(b"unrelated zlib stream")?;
+    let unrelated = unrelated.finish()?;
+    exe.extend_from_slice(b"\xEE\xAA\x76\x1B\xEC\xBB\x20\xF1\xE6\x51");
+    exe.extend_from_slice(&u32::try_from(unrelated.len())?.to_le_bytes());
+    exe.extend(unrelated);
+    let (containers, files) = unpack_recursive("dell_bios.exe", &exe)?;
+    assert_eq!(containers, [ContainerKind::DellPfs]);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].path, "dell_pfs_0.bin");
+    assert_eq!(files[0].data, b"FIRST");
+    assert_eq!(files[1].path, "dell_pfs_1.bin");
+    assert_eq!(files[1].data, b"IMAGE");
+    // A later recognized section must not be discarded if it is malformed.
+    for incomplete in [
+        b"PFS.HDR.".as_slice(),
+        b"PFS.HDR.\x01\0\0\0\x48\0\0\0",
+        b"PFS.HDR.\x01\0\0\0\x01\0\0\0\0",
+    ] {
+        let mut broken = exe.clone();
+        let mut invalid = ZlibEncoder::new(Vec::new(), Compression::default());
+        invalid.write_all(incomplete)?;
+        let invalid = invalid.finish()?;
+        broken.extend_from_slice(b"\xEE\xAA\x76\x1B\xEC\xBB\x20\xF1\xE6\x51");
+        broken.extend_from_slice(&u32::try_from(invalid.len())?.to_le_bytes());
+        broken.extend(invalid);
+        assert!(matches!(
+            unpack_recursive("broken.exe", &broken),
+            Err(fwbridge_core::error::FwBridgeError::Parse(_))
+        ));
+    }
+    let mut excessive = exe.clone();
+    for _ in 0..4 {
+        excessive.extend_from_slice(&exe[128..]);
+    }
+    assert!(matches!(
+        unpack_recursive("too-many.exe", &excessive),
+        Err(fwbridge_core::error::FwBridgeError::LimitExceeded(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn capsule_length_must_cover_the_entire_image() -> Result<(), Box<dyn std::error::Error>> {
+    let mut image = wrap_capsule_header(b"payload", sample_guid(), 0, CapsuleHeaderSize::Header28)?;
+    assert!(parse_capsule(&image).is_some());
+    image.push(0);
+    assert!(parse_capsule(&image).is_none());
+    Ok(())
+}
+
+#[test]
 fn parses_fmp_v1_v2_v3_and_ami_fid_specs() {
     let img_guid =
         Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap_or_else(|_| Uuid::nil());
@@ -577,6 +652,67 @@ fn accepts_exact_minimum_fmp_payload_header() {
 }
 
 #[test]
+fn ignores_fmp_payload_header_outside_declared_image() {
+    let image_guid =
+        Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap_or_else(|_| Uuid::nil());
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&16u64.to_le_bytes());
+
+    let mut image_header = vec![0u8; 32];
+    image_header[0..4].copy_from_slice(&1u32.to_le_bytes());
+    image_header[4..20].copy_from_slice(&image_guid.to_bytes_le());
+    image_header[24..28].copy_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&image_header);
+    body.extend_from_slice(b"XXXXXXXXXXXXMSS1");
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+    body.extend_from_slice(&0xcafe_babeu32.to_le_bytes());
+
+    let capsule = wrap_capsule_header(&body, FMP_CAPSULE_GUID, 0, CapsuleHeaderSize::Header28)
+        .unwrap_or_default();
+    let parsed = parse_capsule(&capsule);
+    assert!(parsed.is_some());
+    if let Some(parsed) = parsed {
+        assert_eq!(parsed.fmp_images.len(), 1);
+        assert_eq!(parsed.fmp_images[0].fw_version, None);
+        assert_eq!(parsed.fmp_images[0].lowest_supported_version, None);
+    }
+}
+
+#[test]
+fn pe_overlay_requires_complete_physical_sections() {
+    // The four data bytes occupy a 512-byte section on disk.
+    let pe = include_bytes!("fixtures/pe-digest.bin");
+    assert_eq!(pe_overlay_offset(pe), Some(1024));
+    assert_eq!(pe_overlay_offset(&pe[..1024]), Some(1024));
+    assert_eq!(pe_overlay_offset(&pe[..1023]), None);
+    let mut virtual_only = pe.to_vec();
+    virtual_only[392..400].fill(0); // No raw data size or disk offset
+    assert_eq!(pe_overlay_offset(&virtual_only), None);
+}
+
+#[test]
+fn seven_zip_sfx_skips_a_false_marker() -> Result<(), Box<dyn std::error::Error>> {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+
+    let mut archive = ArchiveWriter::new(Cursor::new(Vec::new()))?;
+    archive.push_archive_entry(ArchiveEntry::new_file("image.fd"), Some(&b"payload"[..]))?;
+    let mut sfx = include_bytes!("fixtures/pe-digest.bin").to_vec();
+    sfx.extend_from_slice(b"7z\xbc\xaf\x27\x1cinvalid");
+    sfx.extend(archive.finish()?.into_inner());
+
+    let (containers, files) = unpack_recursive("setup.exe", &sfx)?;
+    assert_eq!(containers, [ContainerKind::SevenZipSfx]);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "image.fd");
+    assert_eq!(files[0].data, b"payload");
+    Ok(())
+}
+
+#[test]
 fn parses_host_helpers_and_multi_offset_zip_sfx() {
     assert_eq!(parse_sysfs_u32("0x10000"), Some(0x10000));
     assert_eq!(parse_sysfs_u32("42"), Some(42));
@@ -635,4 +771,139 @@ fn handles_malformed_and_truncated_inputs_without_panicking() {
         let _ = parse_firmware_inf("broken.inf", buf);
         let _ = unpack_recursive(&format!("case_{idx}.bin"), buf);
     }
+}
+
+#[test]
+fn inf_metadata_requires_an_adjacent_matching_raw_image() -> Result<(), Box<dyn std::error::Error>>
+{
+    let raw = vec![0x55; 1024 * 1024];
+    let capsule = wrap_capsule_header(&raw, Uuid::nil(), 0, CapsuleHeaderSize::Header28)?;
+    let inf = b"FirmwareId={be248459-caf2-4b09-af02-69b6a49974c1}\nFirmwareVersion=42\n";
+    for (image_path, inf_path, image, expected) in [
+        ("bios/image.bin", "bios/IMAGE.inf", &raw, true),
+        ("bios/image.bin", "other/image.inf", &raw, false),
+        ("bios/image.bin", "bios/other.inf", &raw, false),
+        ("bios/image.cap", "bios/image.inf", &capsule, false),
+    ] {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file(image_path, options)?;
+        archive.write_all(image)?;
+        archive.start_file(inf_path, options)?;
+        archive.write_all(inf)?;
+        let bytes = archive.finish()?.into_inner();
+        let (report, _) = fwbridge_core::firmware::analyze_package("package.zip", &bytes)?;
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].esrt_version, expected.then_some(42));
+        if expected {
+            assert_eq!(report.candidates[0].esrt_guid, Some(sample_guid()));
+        } else if matches!(report.candidates[0].kind, FirmwareKind::RawRom) {
+            assert_eq!(report.candidates[0].esrt_guid, None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fmp_inspection_requires_one_complete_image_for_metadata()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (image_count, malformed_second) in [(1u16, false), (2, false), (2, true)] {
+        let table_end = 8 + u64::from(image_count) * 8;
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&image_count.to_le_bytes());
+        for index in 0..image_count {
+            body.extend_from_slice(&(table_end + u64::from(index) * 48).to_le_bytes());
+        }
+        for index in 0..image_count {
+            let mut image = vec![0u8; 48];
+            let version = if malformed_second && index == 1 {
+                99u32
+            } else {
+                1u32
+            };
+            image[0..4].copy_from_slice(&version.to_le_bytes());
+            image[4..20].copy_from_slice(&sample_guid().to_bytes_le());
+            image[24..28].copy_from_slice(&16u32.to_le_bytes());
+            image[32..36].copy_from_slice(b"MSS1");
+            image[36..40].copy_from_slice(&16u32.to_le_bytes());
+            image[40..44].copy_from_slice(&42u32.to_le_bytes());
+            body.extend_from_slice(&image);
+        }
+        let bytes = wrap_capsule_header(&body, FMP_CAPSULE_GUID, 0, CapsuleHeaderSize::Header28)?;
+        let (report, _) = fwbridge_core::firmware::analyze_package("image.cap", &bytes)?;
+        assert_eq!(report.candidates.len(), 1);
+        let candidate = &report.candidates[0];
+        let single = image_count == 1;
+        assert_eq!(candidate.esrt_guid, single.then_some(sample_guid()));
+        assert_eq!(candidate.esrt_version, single.then_some(42));
+        let parsed = candidate.capsule.as_ref().ok_or("parsed capsule")?;
+        assert_eq!(
+            parsed.fmp_images.len(),
+            if malformed_second {
+                0
+            } else {
+                usize::from(image_count)
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_fmp_never_falls_back_to_raw() -> Result<(), Box<dyn std::error::Error>> {
+    let mut bytes = vec![0u8; 1024 * 1024];
+    bytes[..16].copy_from_slice(&FMP_CAPSULE_GUID.to_bytes_le());
+    for name in ["broken.cap", "broken.bin"] {
+        let (report, _) = fwbridge_core::firmware::analyze_package(name, &bytes)?;
+        assert!(report.candidates.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn fmp_rejects_out_of_range_driver_and_vendor_data() -> Result<(), Box<dyn std::error::Error>> {
+    let mut body = [0u8; 80];
+    body[0] = 1;
+    body[4] = 1;
+    body[6] = 1;
+    body[16] = 32;
+    body[32] = 1;
+    body[56] = 8;
+    for (driver, vendor, count) in [(24, 8, 1), (23, 8, 0), (32, 8, 0), (24, 9, 0)] {
+        body[8] = driver;
+        body[60] = vendor;
+        let bytes = wrap_capsule_header(&body, FMP_CAPSULE_GUID, 0, CapsuleHeaderSize::Header28)?;
+        assert_eq!(
+            parse_capsule(&bytes)
+                .ok_or("missing header")?
+                .fmp_images
+                .len(),
+            count
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fmp_marker_search_is_bounded_but_accepts_a_late_header() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut body = vec![0u8; 48 + 16384 + 16];
+    body[0] = 1;
+    body[6] = 1;
+    body[8] = 16;
+    body[16] = 1;
+    body[40..44].copy_from_slice(&16400u32.to_le_bytes());
+    for (offset, expected) in [(16380, Some(42)), (16381, None)] {
+        let image = &mut body[48..];
+        image.fill(0);
+        image[offset..offset + 4].copy_from_slice(b"MSS1");
+        image[offset + 4] = 16;
+        image[offset + 8] = 42;
+        let bytes = wrap_capsule_header(&body, FMP_CAPSULE_GUID, 0, CapsuleHeaderSize::Header28)?;
+        let capsule = parse_capsule(&bytes).ok_or("missing capsule")?;
+        assert_eq!(capsule.fmp_images[0].fw_version, expected);
+    }
+    Ok(())
 }

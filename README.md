@@ -27,7 +27,7 @@ It is written in Rust with `#![forbid(unsafe_code)]`. It does not need `innoextr
 
 ### What it does
 
-Many laptop vendors publish BIOS updates as Windows `.exe` installers instead of LVFS firmware. Those installers often contain signed UEFI payloads (`.fd`, `.cap`, or `isflash.bin`) that the firmware can install through **UEFI Capsule-on-Disk**.
+Many laptop vendors publish BIOS updates as Windows `.exe` installers instead of LVFS firmware. These installers may contain `.fd`, `.cap`, or `isflash.bin` images. Support for **UEFI Capsule-on-Disk** and the required image format depend on the target device.
 
 `fwbridge` performs four stages:
 
@@ -41,7 +41,7 @@ Many laptop vendors publish BIOS updates as Windows `.exe` installers instead of
 - It never writes `/boot`, `/sys/firmware/efi/efivars`, or `/etc/fwupd`.
 - It never flashes firmware. `fwupd` and the platform firmware perform the final installation after an explicit user action and reboot.
 - It never disables Secure Boot, kernel lockdown, TPM protections, or firmware rollback checks.
-- It does not provide a complete Windows Authenticode verdict. It verifies embedded X.509 signatures and reports the chain, trust status, validity period, and failure reason. PE Authenticode content digests and timestamp countersignatures remain outside the current scope.
+- It does not establish who produced the image. Embedded X.509 chains are checked separately against local roots. The tool does not verify the CMS signature, signer authorization, or timestamp.
 
 ### Supported formats
 
@@ -96,7 +96,15 @@ fwbridge inspect ~/Downloads/firmware.exe --json
 fwbridge convert ~/Downloads/firmware.exe -o firmware.cab
 ```
 
-The default `--capsule-header none` leaves `firmware.bin` unwrapped. The `uefi_capsule` plugin in `fwupd` then adds a 4096-byte `EFI_CAPSULE_HEADER` using the live ESRT capsule flags. Use `--capsule-header bytes28` or `--capsule-header bytes4096` when the vendor format requires a prebuilt header. Add `--emit-capsule firmware.cap` to write a standalone capsule.
+The default `--capsule-header none` preserves the input bytes in `firmware.bin`. Choose `bytes28` or `bytes4096` to add a header. For a separate file, `--emit-capsule firmware.cap` defaults to preserving an existing capsule or adding a 4096-byte header to a raw image.
+
+You can package a custom or modified image without a vendor signature. For an offline build, set the device GUID and image version in your environment and run
+
+```bash
+fwbridge convert custom.fd --no-host --guid "$ESRT_GUID" --fw-version "$FW_VERSION" -o custom.cab
+```
+
+`--fw-version` sets the release version in the CAB metadata. `--no-host` skips all host checks, including the minimum version check. During installation, `fwupd` and the device can still reject the update.
 
 #### 4. Review the archive before staging
 
@@ -119,12 +127,13 @@ fwupdmgr local-install firmware.cab
 ### Safety model
 
 - When a package contains several images, `inspect` and `convert` look for a unique ESRT match. If the choice is ambiguous, `inspect` leaves `compatibility` unset and `convert` requires `--candidate` with a unique path or suffix.
-- Certificate diagnostics check signatures along a path to a local trust anchor. They do not verify the Authenticode file digest or timestamp.
-- Conversion refuses an ESRT GUID mismatch, an unavailable ESRT device list, or a version below the device minimum. `--force` can override compatibility errors except anti-rollback. Use `--no-host` for deliberate offline packaging. `--guid` is applied before compatibility evaluation.
+- `inspect --json` reports the PE digest comparison against the first PKCS#7 entry in `package.outer_pe_authenticode_digest` and `package.candidates[].authenticode_digest`. Values are `match`, `mismatch`, `unsigned` (no certificate table), `unavailable` (comparison failed), or `null` (non-PE). These results never block packaging. A match does not prove authenticity.
+- FMP conversion requires exactly one well-formed payload image. A raw image inherits the GUID and version from an INF only when the package has one candidate and one applicable INF, both in the same directory with matching filename stems.
+- With host checks enabled, `convert` rejects a GUID mismatch, an empty ESRT device list, or a version below the device minimum. It applies `--guid` before checking compatibility. `--force` can override compatibility errors except the minimum version check.
 - The tool checks AC power and battery level even when `platform.ini` is missing. Lenovo `83M0` requires AC power and at least 30% battery for the platform update path.
 - `ForceFlash ALL=1` and `UpdateFactoryCopy=1` can reset custom Secure Boot keys and EFI `BootOrder` entries on affected Lenovo firmware. Prepare a fallback `/EFI/BOOT/BOOTX64.EFI` and review the warning before rebooting.
 - TPM2 PCR 0/7 changes can affect automatic LUKS or BitLocker unlocking.
-- Extraction rejects path traversal and symlink traversal, enforces byte/file/entry/depth limits, writes to a private staging directory, and atomically publishes a new output directory. Existing output directories are rejected.
+- `extract` requires Linux with `/proc/self/fd` available. It limits bytes, entries, files, and nesting depth, writes into a private directory (`0700`), then publishes the directory atomically at a new path. Group- or world-writable parent directories must have the sticky bit set.
 
 ### Build from source
 

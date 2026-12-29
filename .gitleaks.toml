@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Rust build artifacts are generated and are not source inputs"
+paths = ['''^(\./)?target/''']

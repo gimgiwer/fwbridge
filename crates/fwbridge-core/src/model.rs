@@ -133,6 +133,16 @@ pub struct InfSidecarInfo {
     pub driver_ver: Option<String>,
 }
 
+/// PE content comparison only. The CMS signer and timestamp are not verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthenticodeDigest {
+    Match,
+    Mismatch,
+    Unsigned,
+    Unavailable,
+}
+
 /// Analyzed firmware candidate ready for verification and packaging.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirmwareArtifact {
@@ -140,6 +150,8 @@ pub struct FirmwareArtifact {
     pub kind: FirmwareKind,
     pub size: usize,
     pub sha256: String,
+    /// Authenticode content digest result when this artifact is a PE image.
+    pub authenticode_digest: Option<AuthenticodeDigest>,
     pub esrt_guid: Option<Uuid>,
     pub esrt_version: Option<u32>,
     pub version_label: Option<String>,
@@ -159,6 +171,8 @@ pub struct PackageReport {
     pub input_size: usize,
     pub containers: Vec<ContainerKind>,
     pub outer_pe_certs: Vec<CertSummary>,
+    /// Whether the outer PE Authenticode digest matches the embedded digest.
+    pub outer_pe_authenticode_digest: Option<AuthenticodeDigest>,
     pub unpacked_files: Vec<String>,
     pub efi_tools: Vec<String>,
     pub platform_ini: Option<PlatformIniInfo>,

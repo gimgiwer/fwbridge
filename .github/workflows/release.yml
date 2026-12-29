@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,14 +29,15 @@ jobs:
             os: ubuntu-26.04-arm
             static: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install musl tools
         if: matrix.static
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
       - name: Build release binary
@@ -51,7 +52,10 @@ jobs:
             FILE_INFO="$(file "$BIN")"
             grep -qiE "statically linked|static-pie linked" <<< "$FILE_INFO"
           fi
-          "$BIN" --version
+          VERSION="$("$BIN" --version)"
+          echo "$VERSION"
+          test "v${VERSION#fwbridge }" = "$GITHUB_REF_NAME"
+          test -s ".github/releases/${GITHUB_REF_NAME}.md"
           "$BIN" --help > /dev/null
       - name: Package tarball
         run: |
@@ -61,7 +65,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/fwbridge" "dist/${PKG}/"
           cp LICENSE README.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-${{ matrix.target }}
           path: dist/*.tar.gz
@@ -70,15 +74,22 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: dist-*
           merge-multiple: true
           path: release-assets
+      - name: Check release archives
+        working-directory: release-assets
+        run: |
+          archives=(fwbridge-"${GITHUB_REF_NAME}"-*.tar.gz)
+          sha256sum "${archives[@]}" > SHA256SUMS
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           name: ${{ github.ref_name }}
           generate_release_notes: false
@@ -86,3 +97,4 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release-assets/*.tar.gz
+            release-assets/SHA256SUMS

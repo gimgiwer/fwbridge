@@ -19,7 +19,7 @@ pub fn analyze_package(
     raw_input: &[u8],
 ) -> Result<(PackageReport, Vec<UnpackedFile>)> {
     let input_sha256 = sha256_hex(raw_input);
-    let outer_pe_certs = pe_sig::extract_pe_certs(raw_input, "OuterPE");
+    let (outer_pe_certs, outer_pe_authenticode_digest) = pe_sig::inspect_pe(raw_input, "OuterPE");
     let root_name = std::path::Path::new(input_path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -58,15 +58,18 @@ pub fn analyze_package(
         }
     }
 
-    // Backfill ESRT GUID / version from `.inf` sidecar if a raw ROM lacked `$BVDT$`/`FMP`.
-    if let Some(first_inf) = inf_sidecars.first() {
-        for cand in &mut candidates {
-            if cand.esrt_guid.is_none() {
-                cand.esrt_guid = first_inf.firmware_id;
-            }
-            if cand.esrt_version.is_none() {
-                cand.esrt_version = first_inf.firmware_version;
-            }
+    // A sidecar can identify only its adjacent raw image.
+    if let ([candidate], [inf]) = (candidates.as_mut_slice(), inf_sidecars.as_slice())
+        && matches!(candidate.kind, FirmwareKind::RawRom)
+    {
+        let image = std::path::Path::new(&candidate.path);
+        let sidecar = std::path::Path::new(&inf.file_path);
+        if image.parent() == sidecar.parent()
+            && let (Some(a), Some(b)) = (image.file_stem(), sidecar.file_stem())
+            && a.eq_ignore_ascii_case(b)
+        {
+            candidate.esrt_guid = inf.firmware_id;
+            candidate.esrt_version = inf.firmware_version;
         }
     }
 
@@ -78,6 +81,7 @@ pub fn analyze_package(
         input_size: raw_input.len(),
         containers,
         outer_pe_certs,
+        outer_pe_authenticode_digest,
         unpacked_files,
         efi_tools,
         platform_ini,
@@ -100,32 +104,25 @@ fn inspect_candidate(file: &UnpackedFile) -> Option<(FirmwareArtifact, Option<Pl
                 || ext.eq_ignore_ascii_case("bio")
         });
 
-    let insyde_parsed = insyde::parse_insyde(&file.data);
+    let is_fmp = file
+        .data
+        .starts_with(&capsule::FMP_CAPSULE_GUID.to_bytes_le());
     let capsule_parsed = capsule::parse_capsule(&file.data);
+    if is_fmp && capsule_parsed.is_none() {
+        return None;
+    }
+    // Embedded markers must not override FMP metadata.
+    let insyde_parsed = if is_fmp {
+        None
+    } else {
+        insyde::parse_insyde(&file.data)
+    };
 
-    if insyde_parsed.is_none() && capsule_parsed.is_none() {
-        if !has_fw_ext || file.data.len() < 1024 * 1024 {
-            return None;
-        }
-        let ami_fid = capsule::parse_ami_fid(&file.data);
-        return Some((
-            FirmwareArtifact {
-                path: file.path.clone(),
-                kind: FirmwareKind::RawRom,
-                size: file.data.len(),
-                sha256: sha256_hex(&file.data),
-                esrt_guid: None,
-                esrt_version: None,
-                version_label: ami_fid.as_ref().and_then(|f| f.bios_version.clone()),
-                model_label: ami_fid.as_ref().and_then(|f| f.project_tag.clone()),
-                release_date: ami_fid.as_ref().and_then(|f| f.build_date.clone()),
-                insyde: None,
-                capsule: None,
-                ami_fid,
-                pe_certs: pe_sig::extract_pe_certs(&file.data, &file.path),
-            },
-            None,
-        ));
+    if insyde_parsed.is_none()
+        && capsule_parsed.is_none()
+        && (!has_fw_ext || file.data.len() < 1024 * 1024)
+    {
+        return None;
     }
 
     let (insyde_info, embedded_ini) = match insyde_parsed {
@@ -149,7 +146,10 @@ fn inspect_candidate(file: &UnpackedFile) -> Option<(FirmwareArtifact, Option<Pl
         .or_else(|| {
             capsule_parsed
                 .as_ref()
-                .and_then(|c| c.fmp_images.first())
+                .and_then(|c| match c.fmp_images.as_slice() {
+                    [image] => Some(image),
+                    _ => None,
+                })
                 .and_then(|img| img.fw_version)
         });
     let version_label = insyde_info
@@ -164,7 +164,7 @@ fn inspect_candidate(file: &UnpackedFile) -> Option<(FirmwareArtifact, Option<Pl
         .as_ref()
         .and_then(|i| i.release_date.clone())
         .or_else(|| ami_fid.as_ref().and_then(|f| f.build_date.clone()));
-    let pe_certs = pe_sig::extract_pe_certs(&file.data, &file.path);
+    let (pe_certs, authenticode_digest) = pe_sig::inspect_pe(&file.data, &file.path);
 
     Some((
         FirmwareArtifact {
@@ -172,6 +172,7 @@ fn inspect_candidate(file: &UnpackedFile) -> Option<(FirmwareArtifact, Option<Pl
             kind,
             size: file.data.len(),
             sha256: sha256_hex(&file.data),
+            authenticode_digest,
             esrt_guid,
             esrt_version,
             version_label,
@@ -191,19 +192,14 @@ fn resolve_esrt_guid(
     capsule_parsed: Option<&crate::model::CapsuleInfo>,
 ) -> Option<uuid::Uuid> {
     insyde_info.and_then(|i| i.esrt_guid).or_else(|| {
-        capsule_parsed.and_then(|c| {
-            c.fmp_images
-                .first()
-                .map(|img| img.update_image_type_id)
-                .or_else(|| {
-                    if c.capsule_guid == capsule::FMP_CAPSULE_GUID
-                        || c.capsule_guid == capsule::AMI_APTIO_CAPSULE_GUID
-                    {
-                        None
-                    } else {
-                        Some(c.capsule_guid)
-                    }
-                })
+        capsule_parsed.and_then(|c| match c.fmp_images.as_slice() {
+            [image] => Some(image.update_image_type_id),
+            [] if c.capsule_guid != capsule::FMP_CAPSULE_GUID
+                && c.capsule_guid != capsule::AMI_APTIO_CAPSULE_GUID =>
+            {
+                Some(c.capsule_guid)
+            }
+            _ => None,
         })
     })
 }

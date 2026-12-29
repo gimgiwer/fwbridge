@@ -146,6 +146,7 @@ mod tests {
             size: 1,
             sha256: "00".repeat(32),
             esrt_guid: None,
+            authenticode_digest: None,
             esrt_version: None,
             version_label: None,
             model_label: None,

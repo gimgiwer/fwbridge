@@ -3,8 +3,7 @@ use std::io::Cursor;
 use sevenz_rust2::{ArchiveReader, Password};
 
 use super::{
-    MAX_ARCHIVE_ENTRIES, RawEntry, UnpackBudget, find_all_subslice_offsets, pe_overlay_offset,
-    read_bounded,
+    MAX_ARCHIVE_ENTRIES, RawEntry, UnpackBudget, pe_overlay_offset, read_bounded, sfx_slices,
 };
 use crate::error::{FwBridgeError, Result};
 
@@ -14,34 +13,17 @@ pub(crate) fn try_extract(
     data: &[u8],
     budget: &mut UnpackBudget,
 ) -> Result<Option<(bool, Vec<RawEntry>)>> {
-    let candidates: Vec<(bool, usize)> = if data.starts_with(SEVENZ_MAGIC) {
-        vec![(false, 0)]
-    } else if data.starts_with(b"MZ") {
-        let overlay = pe_overlay_offset(data).unwrap_or(0).min(data.len());
-        let mut offs: Vec<usize> = find_all_subslice_offsets(&data[overlay..], SEVENZ_MAGIC)
-            .into_iter()
-            .map(|rel| overlay + rel)
-            .collect();
-        if offs.is_empty() {
-            offs = find_all_subslice_offsets(data, SEVENZ_MAGIC);
-        }
-        offs.into_iter().map(|off| (true, off)).collect()
+    let is_sfx = data.starts_with(b"MZ");
+    let reader = if is_sfx {
+        let overlay = pe_overlay_offset(data).unwrap_or(0);
+        sfx_slices(data, overlay, SEVENZ_MAGIC)
+            .find_map(|s| ArchiveReader::new(Cursor::new(s), Password::empty()).ok())
+    } else if data.starts_with(SEVENZ_MAGIC) {
+        ArchiveReader::new(Cursor::new(data), Password::empty()).ok()
     } else {
-        return Ok(None);
+        None
     };
-
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-
-    let mut chosen: Option<(bool, ArchiveReader<Cursor<&[u8]>>)> = None;
-    for (is_sfx, start) in candidates {
-        if let Ok(reader) = ArchiveReader::new(Cursor::new(&data[start..]), Password::empty()) {
-            chosen = Some((is_sfx, reader));
-            break;
-        }
-    }
-    let Some((is_sfx, mut reader)) = chosen else {
+    let Some(mut reader) = reader else {
         return Ok(None);
     };
 
