@@ -1,6 +1,6 @@
 pkgbase = fwbridge-git
-	pkgdesc = Development version of the OEM Windows BIOS/UEFI package bridge for fwupd
-	pkgver = r30.g74364b1
+	pkgdesc = Extract BIOS and UEFI images from Windows installers and build fwupd CAB archives (development version)
+	pkgver = r31.g9c76704
 	pkgrel = 1
 	url = https://github.com/gimgiwer/fwbridge
 	arch = x86_64

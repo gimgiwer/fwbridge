@@ -13,6 +13,8 @@ env:
 
 jobs:
   build:
+    # Moving an existing tag must not replace published binaries.
+    if: github.event.created
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -63,7 +65,7 @@ jobs:
           PKG="fwbridge-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/fwbridge" "dist/${PKG}/"
-          cp LICENSE README.md "dist/${PKG}/"
+          cp LICENSE README.md README-ru.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
